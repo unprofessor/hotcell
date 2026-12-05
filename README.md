@@ -33,6 +33,18 @@ cd hotcell
 cargo install --path .
 ```
 
+### Static build
+
+A cell with network access runs hotcell itself inside the sandbox to reach its
+allowed endpoints. A cell rooted in an OCI image has no host libraries to load
+it from, so it needs a statically linked hotcell; hotcell says so before
+running such a cell. Build one with the musl target:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo install --git https://github.com/unprofessor/hotcell --target x86_64-unknown-linux-musl
+```
+
 ## Quick start
 
 Create a `Cellfile` in any directory:

@@ -686,9 +686,12 @@ surface DeveloperCLI {
     @guarantee ImageCellValidatedEarly
         -- An oci provisioner whose image reference is not pinned to a content
         -- digest is rejected when the Cellfile is read, as is one on a host
-        -- missing the tooling needed to fetch and unpack images. Either is
-        -- reported before the execution plan is displayed and before anything
-        -- runs. Cells of other kinds need no such tooling.
+        -- missing the tooling needed to fetch and unpack images, as is one
+        -- with allowed endpoints when this hotcell cannot run its network
+        -- mediation inside an arbitrary image (a build that depends on the
+        -- host's shared libraries). Each is reported before the execution plan
+        -- is displayed and before anything runs. Cells of other kinds need no
+        -- such tooling.
 
     @guarantee BindableCellOrEarlyFailure
         -- A declared repo slot is a requirement. If any slot has no binding on
