@@ -426,6 +426,180 @@ pub fn build_agent_command(
     arguments
 }
 
+/// Lists the extra host files to mount in the fetch sandbox: skopeo's
+/// [`tool_closure`], plus the real `/etc/resolv.conf` when it's a link to a
+/// file outside the base system (systemd-resolved puts it in `/run`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called once the oci provisioner is wired into the plan"
+    )
+)]
+pub fn fetch_host_paths(skopeo: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = tool_closure(skopeo)?;
+    if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
+        if !in_base_system(&resolv) {
+            paths.push(resolv);
+        }
+    }
+    Ok(paths)
+}
+
+/// Lists the files `tool` needs to run in a sandbox that only mounts the
+/// base system: the binary, plus every library and loader path `ldd` prints
+/// for it, leaving out paths the base system already covers.
+///
+/// Fails if `tool` isn't an ELF binary (e.g. a wrapper script, whose
+/// dependencies `ldd` can't see) or if `ldd` reports a missing library.
+pub fn tool_closure(tool: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::Read;
+    let tool = std::fs::canonicalize(tool)
+        .map_err(|e| anyhow::anyhow!("resolve {}: {e}", tool.display()))?;
+    let mut magic = [0u8; 4];
+    let elf = std::fs::File::open(&tool)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF";
+    if !elf {
+        anyhow::bail!(
+            "{} is not an executable binary (a wrapper script?), so hotcell can't tell \
+             what it needs inside its sandbox; install a distribution package or a \
+             static build instead",
+            tool.display()
+        );
+    }
+    // ldd may run the tool's loader; this is the operator's own tool, which
+    // hotcell is about to run anyway.
+    let ldd = Command::new("ldd")
+        .arg(&tool)
+        .output()
+        .map_err(|e| anyhow::anyhow!("run ldd on {}: {e}", tool.display()))?;
+    let listing = String::from_utf8_lossy(&ldd.stdout);
+    if let Some(line) = listing.lines().find(|l| l.contains("not found")) {
+        anyhow::bail!("{} can't load a library: {}", tool.display(), line.trim());
+    }
+    let mut paths = vec![tool];
+    for word in listing.split_whitespace() {
+        let path = Path::new(word);
+        if path.is_absolute() && path.exists() && !paths.iter().any(|p| p == path) {
+            paths.push(path.to_path_buf());
+        }
+    }
+    paths.retain(|p| !in_base_system(p));
+    Ok(paths)
+}
+
+/// True when `path` is under a directory [`BASE_RO_BINDS`] mounts.
+fn in_base_system(path: &Path) -> bool {
+    BASE_RO_BINDS.iter().any(|(src, _)| path.starts_with(src))
+}
+
+/// The tag an image is stored under in a cell's OCI layout.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called once the oci provisioner is wired into the plan"
+    )
+)]
+pub const IMAGE_TAG: &str = "hotcell";
+
+/// Build the **image fetch** command (`ImageFetchIsolated`): `skopeo copy`
+/// pulls `image` into the OCI layout at `store`, in a sandbox of its own.
+/// It shares the network and sees the host base system read-only (its
+/// libraries, CA certificates, registry config), the trust `policy` and the
+/// registry login `authfile` read-only, and nothing else of the host: the
+/// operator's home and the cell rootfs are not mounted. `store` is its only
+/// writable path. The environment is cleared, so no host credential or
+/// config variable reaches it.
+///
+/// `skopeo` is the tool's canonical host path, and `host_paths` the other
+/// host files it needs outside the base system (see [`fetch_host_paths`]);
+/// each is mounted read-only at its own path.
+// shortcut: proxy variables and ~/.config/containers/registries.conf don't
+// reach skopeo; pass them through if a registry is only reachable that way.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called once the oci provisioner is wired into the plan"
+    )
+)]
+pub fn build_fetch_command(
+    store: &Path,
+    image: &str,
+    skopeo: &Path,
+    host_paths: &[PathBuf],
+    policy: &Path,
+    authfile: Option<&Path>,
+) -> Vec<Argument> {
+    let path = |p: &Path| {
+        absolutize(p)
+            .to_str()
+            .expect("fetch paths must be valid UTF-8")
+            .to_string()
+    };
+    let skopeo = path(skopeo);
+    let policy_in_sandbox = format!("{HOST_STAGING_DIR}/policy.json");
+    let authfile_in_sandbox = format!("{HOST_STAGING_DIR}/auth.json");
+
+    let mut arguments: Vec<Argument> = Vec::new();
+    for (src, dst) in BASE_RO_BINDS {
+        arguments.push(Argument::new(
+            "--ro-bind",
+            [src.to_string(), dst.to_string()],
+        ));
+    }
+    for host_path in host_paths {
+        let host_path = path(host_path);
+        arguments.push(Argument::new("--ro-bind", [host_path.clone(), host_path]));
+    }
+    arguments.push(Argument::new("--tmpfs", ["/tmp".to_string()]));
+    arguments.push(Argument::new("--proc", ["/proc".to_string()]));
+    arguments.push(Argument::new("--dev", ["/dev".to_string()]));
+    arguments.push(Argument::new("--bind", [path(store), "/image".to_string()]));
+    arguments.push(Argument::new(
+        "--ro-bind",
+        [path(policy), policy_in_sandbox.clone()],
+    ));
+    if let Some(authfile) = authfile {
+        arguments.push(Argument::new(
+            "--ro-bind",
+            [path(authfile), authfile_in_sandbox.clone()],
+        ));
+    }
+    arguments.push(Argument::new("--unshare-all", []));
+    arguments.push(Argument::new("--share-net", []));
+    arguments.push(Argument::new("--die-with-parent", []));
+    arguments.push(Argument::new("--clearenv", []));
+    arguments.push(Argument::new(
+        "--setenv",
+        ["PATH".to_string(), "/usr/bin:/bin".to_string()],
+    ));
+    arguments.push(Argument::new(
+        "--setenv",
+        ["HOME".to_string(), "/tmp".to_string()],
+    ));
+
+    // Never `--insecure-policy` or `--src-creds`: trust and credentials come
+    // only from the files mounted above (`ImageTrustPolicyEnforced`,
+    // `RegistryCredentialsStayOutOfCell`).
+    let mut command = vec![
+        skopeo,
+        "copy".to_string(),
+        "--policy".to_string(),
+        policy_in_sandbox,
+    ];
+    if authfile.is_some() {
+        command.extend(["--authfile".to_string(), authfile_in_sandbox]);
+    }
+    command.push(format!("docker://{image}"));
+    command.push(format!("oci:/image:{IMAGE_TAG}"));
+    arguments.push(Argument::new("--", command));
+    arguments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +662,126 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stdout, "from-the-image\n", "stderr: {stderr}");
+    }
+
+    #[test]
+    fn the_fetch_sandbox_sees_only_what_it_needs() {
+        let arguments = build_fetch_command(
+            Path::new("/store"),
+            "busybox@sha256:abc",
+            Path::new("/opt/bin/skopeo"),
+            &[
+                PathBuf::from("/opt/bin/skopeo"),
+                PathBuf::from("/opt/lib/libgpgme.so.45"),
+            ],
+            Path::new("/etc/containers/policy.json"),
+            Some(Path::new("/home/op/.docker/config.json")),
+        );
+        let binds: Vec<(&str, &str, &str)> = arguments
+            .iter()
+            .filter(|a| a.flag.ends_with("bind"))
+            .map(|a| (a.flag.as_str(), a.values[0].as_str(), a.values[1].as_str()))
+            .filter(|(_, src, _)| !BASE_RO_BINDS.iter().any(|(b, _)| b == src))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                ("--ro-bind", "/opt/bin/skopeo", "/opt/bin/skopeo"),
+                (
+                    "--ro-bind",
+                    "/opt/lib/libgpgme.so.45",
+                    "/opt/lib/libgpgme.so.45"
+                ),
+                ("--bind", "/store", "/image"),
+                (
+                    "--ro-bind",
+                    "/etc/containers/policy.json",
+                    "/hotcell/policy.json"
+                ),
+                (
+                    "--ro-bind",
+                    "/home/op/.docker/config.json",
+                    "/hotcell/auth.json"
+                ),
+            ]
+        );
+        assert!(arguments.iter().any(|a| a.flag == "--clearenv"));
+        let command = &arguments.last().unwrap().values;
+        assert_eq!(
+            command[1..],
+            [
+                "copy",
+                "--policy",
+                "/hotcell/policy.json",
+                "--authfile",
+                "/hotcell/auth.json",
+                "docker://busybox@sha256:abc",
+                "oci:/image:hotcell",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_binarys_closure_leaves_out_the_base_system() {
+        // A copy of /bin/true outside the base system, linking only to
+        // libraries inside it.
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::copy(std::fs::canonicalize("/bin/true").unwrap(), &tool).unwrap();
+        assert_eq!(tool_closure(&tool).unwrap(), [tool.canonicalize().unwrap()]);
+        assert!(tool_closure(Path::new("/bin/true")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wrapper_script_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("skopeo");
+        std::fs::write(&tool, "#!/bin/sh\nexec /elsewhere/skopeo \"$@\"\n").unwrap();
+        let err = tool_closure(&tool).unwrap_err().to_string();
+        assert!(err.contains("not an executable binary"), "{err}");
+    }
+
+    /// Pulls a real image, so it needs the network and skopeo on PATH (or its
+    /// binary in `SKOPEO`): `cargo test -- --ignored fetch`.
+    #[test]
+    #[ignore]
+    fn fetch_pulls_a_pinned_image_into_the_store() {
+        let skopeo = std::env::var_os("SKOPEO")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .map(|dir| dir.join("skopeo"))
+                    .find(|p| p.is_file())
+            })
+            .expect("skopeo on PATH")
+            .canonicalize()
+            .unwrap();
+        let host_paths = fetch_host_paths(&skopeo).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        // A test fixture: the policy under test is that one is always passed.
+        let policy = dir.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            r#"{"default": [{"type": "insecureAcceptAnything"}]}"#,
+        )
+        .unwrap();
+
+        let image = "docker.io/library/busybox@sha256:\
+                     a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
+        let status = collapse(&build_fetch_command(
+            &store,
+            image,
+            &skopeo,
+            &host_paths,
+            &policy,
+            None,
+        ))
+        .status()
+        .unwrap();
+        assert!(status.success());
+        let index = std::fs::read_to_string(store.join("index.json")).unwrap();
+        assert!(index.contains(&format!("\"{IMAGE_TAG}\"")), "{index}");
     }
 }

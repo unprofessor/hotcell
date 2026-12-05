@@ -18,6 +18,7 @@
 //! agent is not. Mirrors `ProvisionerRunsInCell`, `BootstrapRiskProfile`,
 //! `ProvisionerCannotWriteHost`, and `ProvisionerCleanEnvironment`.
 
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -125,7 +126,8 @@ pub fn validate_provisioner(spec: &ProvisionerSpec, networked: bool) -> anyhow::
     match spec {
         ProvisionerSpec::Oci { image } => validate_oci(
             image,
-            std::env::var_os("PATH").as_deref(),
+            &|key| std::env::var_os(key),
+            Path::new(SYSTEM_TRUST_POLICY),
             networked && !cfg!(target_feature = "crt-static"),
         ),
         ProvisionerSpec::None | ProvisionerSpec::Shell { .. } => Ok(()),
@@ -136,12 +138,16 @@ pub fn validate_provisioner(spec: &ProvisionerSpec, networked: bool) -> anyhow::
 const OCI_TOOLS: &[&str] = &["skopeo", "umoci"];
 
 /// Validate an `oci` provisioner (`ImageCellValidatedEarly`): the image must
-/// be digest-pinned and every tool in [`OCI_TOOLS`] must be on `path`. A
-/// networked cell runs this hotcell binary as its forwarder inside the image,
-/// so `dynamic_forwarder` (a dynamically linked hotcell) is refused there.
+/// be digest-pinned, every tool in [`OCI_TOOLS`] must be on `env`'s `PATH`,
+/// skopeo must be a binary whose libraries can be found ([`isolation::tool_closure`]),
+/// there must be a trust policy, and the registry login file (if any) must
+/// not need a credential helper. A networked cell runs this hotcell binary as
+/// its forwarder inside the image, so `dynamic_forwarder` (a dynamically
+/// linked hotcell) is refused there.
 fn validate_oci(
     image: &str,
-    path: Option<&std::ffi::OsStr>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    system_policy: &Path,
     dynamic_forwarder: bool,
 ) -> anyhow::Result<()> {
     if !is_digest_pinned(image) {
@@ -152,7 +158,7 @@ fn validate_oci(
     let missing: Vec<&str> = OCI_TOOLS
         .iter()
         .copied()
-        .filter(|tool| !on_path(tool, path))
+        .filter(|tool| find_on_path(tool, env("PATH").as_deref()).is_none())
         .collect();
     if !missing.is_empty() {
         anyhow::bail!(
@@ -163,6 +169,10 @@ fn validate_oci(
             missing.join(" "),
         );
     }
+    let skopeo = find_on_path("skopeo", env("PATH").as_deref()).expect("checked above");
+    isolation::tool_closure(&skopeo)?;
+    trust_policy(env, system_policy)?;
+    registry_authfile(env)?;
     if dynamic_forwarder {
         anyhow::bail!(
             "an oci cell with network access needs a statically linked hotcell, because \
@@ -172,6 +182,74 @@ fn validate_oci(
     }
     // shortcut: fetch/unpack are not built yet; this keeps a valid oci cell from reaching the plan.
     anyhow::bail!("the oci provisioner is not implemented yet")
+}
+
+/// Where skopeo looks for the system-wide trust policy.
+const SYSTEM_TRUST_POLICY: &str = "/etc/containers/policy.json";
+
+/// The image trust policy the fetch enforces (`ImageTrustPolicyEnforced`),
+/// found where skopeo itself looks: the operator's
+/// `$HOME/.config/containers/policy.json`, then `system`. With neither there
+/// is no policy to enforce, and the fetch is refused rather than run without
+/// one.
+pub fn trust_policy(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    system: &Path,
+) -> anyhow::Result<PathBuf> {
+    let user = env("HOME").map(|home| PathBuf::from(home).join(".config/containers/policy.json"));
+    user.into_iter()
+        .chain([system.to_path_buf()])
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the oci provisioner needs an image trust policy at \
+                 ~/.config/containers/policy.json or {}; see `man containers-policy.json`",
+                system.display()
+            )
+        })
+}
+
+/// The operator's registry login file, the first that exists of those skopeo
+/// reads: `$REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`,
+/// `$XDG_CONFIG_HOME/containers/auth.json` (default `~/.config`), and
+/// `~/.docker/config.json`. `None` when there is none: public images need no
+/// login. A file that delegates to a credential helper is refused, because
+/// the helper would have to run inside the fetch sandbox.
+// shortcut: skopeo merges logins across all of these files; we use only the
+// first, so a registry logged in to via a later one is fetched anonymously.
+pub fn registry_authfile(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let home = env("HOME").map(PathBuf::from);
+    let config_home = env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let candidates = [
+        env("REGISTRY_AUTH_FILE").map(PathBuf::from),
+        env("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("containers/auth.json")),
+        config_home.map(|d| d.join("containers/auth.json")),
+        home.map(|h| h.join(".docker/config.json")),
+    ];
+    let Some(file) = candidates.into_iter().flatten().find(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let contents = std::fs::read(&file)
+        .map_err(|e| anyhow::anyhow!("read registry login file {}: {e}", file.display()))?;
+    let login: serde_json::Value = serde_json::from_slice(&contents)
+        .map_err(|e| anyhow::anyhow!("parse registry login file {}: {e}", file.display()))?;
+    let helpers = login.get("credsStore").is_some()
+        || login
+            .get("credHelpers")
+            .and_then(|h| h.as_object())
+            .is_some_and(|h| !h.is_empty());
+    if helpers {
+        anyhow::bail!(
+            "registry login file {} uses a credential helper, which the oci provisioner \
+             doesn't support yet; log in with `skopeo login` to store the login in the file",
+            file.display()
+        );
+    }
+    Ok(Some(file))
 }
 
 /// True when `image` ends in `@sha256:` plus 64 lowercase hex digits.
@@ -186,12 +264,14 @@ fn is_digest_pinned(image: &str) -> bool {
     })
 }
 
-/// True when an executable file named `tool` is in a directory of `path`.
-fn on_path(tool: &str, path: Option<&std::ffi::OsStr>) -> bool {
-    path.into_iter().flat_map(std::env::split_paths).any(|dir| {
-        std::fs::metadata(dir.join(tool))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+/// The first executable file named `tool` in a directory of `path`.
+fn find_on_path(tool: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(tool))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Resolve and validate the shell provisioner's script, returning the
@@ -397,9 +477,25 @@ mod oci_tests {
         )));
     }
 
+    /// An environment holding only `vars`.
+    fn env_of(vars: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_os_str().to_owned()))
+            .collect();
+        move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    const NO_SYSTEM_POLICY: &str = "/nonexistent/policy.json";
+
     #[test]
     fn unpinned_image_is_rejected_before_tools_are_checked() {
-        let err = validate_oci("node:22", None, false)
+        let err = validate_oci("node:22", &env_of(&[]), Path::new(NO_SYSTEM_POLICY), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("must be pinned to a digest"), "{err}");
@@ -409,7 +505,8 @@ mod oci_tests {
     fn missing_tools_are_all_named() {
         let empty = tempfile::tempdir().unwrap();
         let image = format!("node@sha256:{DIGEST}");
-        let err = validate_oci(&image, Some(empty.path().as_os_str()), false)
+        let env = env_of(&[("PATH", empty.path())]);
+        let err = validate_oci(&image, &env, Path::new(NO_SYSTEM_POLICY), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("needs skopeo and umoci on PATH"), "{err}");
@@ -418,24 +515,82 @@ mod oci_tests {
     #[test]
     fn present_tools_pass_the_check() {
         let bin = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize("/bin/true").unwrap();
         for tool in OCI_TOOLS {
-            let p = bin.path().join(tool);
-            std::fs::write(&p, "").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::copy(&real, bin.path().join(tool)).unwrap();
         }
         // A non-executable decoy earlier on PATH must not count.
         let decoy = tempfile::tempdir().unwrap();
         std::fs::write(decoy.path().join("skopeo"), "").unwrap();
         let path = std::env::join_paths([decoy.path(), bin.path()]).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let env = env_of(&[("PATH", Path::new(&path)), ("HOME", home.path())]);
         let image = format!("node@sha256:{DIGEST}");
-        let err = validate_oci(&image, Some(&path), false)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, "the oci provisioner is not implemented yet");
+        let validate = |dynamic| {
+            validate_oci(&image, &env, Path::new(NO_SYSTEM_POLICY), dynamic)
+                .unwrap_err()
+                .to_string()
+        };
 
-        let err = validate_oci(&image, Some(&path), true)
-            .unwrap_err()
-            .to_string();
+        let err = validate(false);
+        assert!(err.contains("needs an image trust policy"), "{err}");
+
+        write(&home.path().join(".config/containers/policy.json"), "{}");
+        assert_eq!(
+            validate(false),
+            "the oci provisioner is not implemented yet"
+        );
+        let err = validate(true);
         assert!(err.contains("needs a statically linked hotcell"), "{err}");
+    }
+
+    #[test]
+    fn the_operators_trust_policy_wins_over_the_systems() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("etc/policy.json");
+        let user = dir.path().join("home/.config/containers/policy.json");
+        write(&system, "{}");
+        let env = env_of(&[("HOME", &dir.path().join("home"))]);
+        assert_eq!(trust_policy(&env, &system).unwrap(), system);
+        write(&user, "{}");
+        assert_eq!(trust_policy(&env, &system).unwrap(), user);
+    }
+
+    #[test]
+    fn the_first_registry_login_file_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let docker = home.join(".docker/config.json");
+        let podman = dir.path().join("run/containers/auth.json");
+        let env = env_of(&[
+            ("HOME", &home),
+            ("XDG_RUNTIME_DIR", &dir.path().join("run")),
+        ]);
+        assert_eq!(registry_authfile(&env).unwrap(), None);
+
+        write(&docker, r#"{"auths": {}, "credHelpers": {}}"#);
+        assert_eq!(registry_authfile(&env).unwrap(), Some(docker.clone()));
+        write(&podman, r#"{"auths": {}}"#);
+        assert_eq!(registry_authfile(&env).unwrap(), Some(podman.clone()));
+
+        let named = dir.path().join("named.json");
+        write(&named, r#"{"auths": {}}"#);
+        let env = env_of(&[("HOME", &home), ("REGISTRY_AUTH_FILE", &named)]);
+        assert_eq!(registry_authfile(&env).unwrap(), Some(named));
+    }
+
+    #[test]
+    fn a_registry_login_needing_a_credential_helper_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let docker = home.path().join(".docker/config.json");
+        let env = env_of(&[("HOME", home.path())]);
+        for login in [
+            r#"{"credsStore": "desktop"}"#,
+            r#"{"credHelpers": {"gcr.io": "gcloud"}}"#,
+        ] {
+            write(&docker, login);
+            let err = registry_authfile(&env).unwrap_err().to_string();
+            assert!(err.contains("uses a credential helper"), "{err}");
+        }
     }
 }
