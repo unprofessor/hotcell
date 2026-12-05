@@ -305,6 +305,10 @@ pub struct AgentBridge {
 /// containing only the declared `env` vars, and network access governed by
 /// `bridge`.
 ///
+/// `host_base` layers the host's read-only base system ([`BASE_RO_BINDS`])
+/// over the rootfs. It is false for an image-rooted cell, whose rootfs
+/// brings its own userland (`ImageIsTheRoot`).
+///
 /// Network handling:
 /// - `bridge = None` (empty/offline policy): `--unshare-net` is kept, so the
 ///   agent has no network at all — a private loopback interface only, no
@@ -332,6 +336,7 @@ pub fn build_agent_command(
     workdir: &str,
     env: &[(String, String)],
     bridge: Option<&AgentBridge>,
+    host_base: bool,
     program: &str,
     args: &[String],
 ) -> Vec<Argument> {
@@ -344,12 +349,14 @@ pub fn build_agent_command(
 
     // Cell rootfs as the sandbox root.
     arguments.push(Argument::new("--bind", [cell_fs_str, "/".to_string()]));
-    // Read-only base system.
-    for (src, dst) in BASE_RO_BINDS {
-        arguments.push(Argument::new(
-            "--ro-bind",
-            [src.to_string(), dst.to_string()],
-        ));
+    // Read-only base system, unless the cell brings its own.
+    if host_base {
+        for (src, dst) in BASE_RO_BINDS {
+            arguments.push(Argument::new(
+                "--ro-bind",
+                [src.to_string(), dst.to_string()],
+            ));
+        }
     }
     arguments.push(Argument::new("--tmpfs", ["/tmp".to_string()]));
     arguments.push(Argument::new("--proc", ["/proc".to_string()]));
@@ -360,6 +367,9 @@ pub fn build_agent_command(
     arguments.push(Argument::new("--chdir", [workdir.to_string()]));
 
     if let Some(bridge) = bridge {
+        // shortcut: the forwarder is the dynamically linked hotcell binary, so
+        // in an image-rooted cell it needs a compatible libc in the image;
+        // make it static (or run it under the host's loader) before oci ships.
         // Bind-mount the hotcell binary itself read-only as the forwarder
         // supervisor. `current_exe` is the running hotcell; the cell rootfs
         // does not contain it, so we stage it out-of-band (read-only) where
@@ -415,4 +425,69 @@ pub fn build_agent_command(
         arguments.push(Argument::new("--", command));
     }
     arguments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(cell_fs: &Path, host_base: bool, program: &str, args: &[&str]) -> Vec<Argument> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        build_agent_command(cell_fs, "/work", &[], None, host_base, program, &args)
+    }
+
+    fn ro_bind_targets(arguments: &[Argument]) -> Vec<&str> {
+        arguments
+            .iter()
+            .filter(|a| a.flag == "--ro-bind")
+            .map(|a| a.values[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn only_host_based_cells_get_the_host_base_system() {
+        let cell = Path::new("/cell");
+        let base: Vec<&str> = BASE_RO_BINDS.iter().map(|(_, dst)| *dst).collect();
+        assert_eq!(ro_bind_targets(&agent(cell, true, "/bin/true", &[])), base);
+        assert!(ro_bind_targets(&agent(cell, false, "/bin/true", &[])).is_empty());
+    }
+
+    /// Copy `binary` and the shared libraries `ldd` reports for it into
+    /// `root` at their host paths, so it runs with `root` as `/`.
+    fn install_with_libs(root: &Path, binary: &Path) {
+        let output = Command::new("ldd").arg(binary).output().expect("run ldd");
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let libs = listing.lines().filter_map(|line| {
+            let path = line.split("=>").last()?.split_whitespace().next()?;
+            path.starts_with('/').then(|| PathBuf::from(path))
+        });
+        for file in std::iter::once(binary.to_path_buf()).chain(libs) {
+            let target = root.join(file.strip_prefix("/").unwrap());
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(&file, &target).unwrap();
+        }
+    }
+
+    /// An image-rooted agent sees only its rootfs: the host's `/etc` is not
+    /// layered in, and its own files are.
+    #[test]
+    fn an_image_rooted_agent_sees_its_rootfs_not_the_host() {
+        let root = tempfile::tempdir().unwrap();
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        install_with_libs(root.path(), &sh);
+        std::fs::create_dir_all(root.path().join("work")).unwrap();
+        std::fs::write(root.path().join("image-marker"), "from-the-image").unwrap();
+        assert!(
+            Path::new("/etc/passwd").exists(),
+            "test needs a host /etc/passwd"
+        );
+
+        let script =
+            "read m < /image-marker; echo \"$m\"; [ -e /etc/passwd ] && echo host-etc-visible";
+        let arguments = agent(root.path(), false, sh.to_str().unwrap(), &["-c", script]);
+        let output = collapse(&arguments).output().expect("run bwrap");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stdout, "from-the-image\n", "stderr: {stderr}");
+    }
 }

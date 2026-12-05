@@ -343,7 +343,15 @@ pub fn build_execution_plan(
 
     let agent = PlanStep::new(
         "agent",
-        isolation::build_agent_command(&cell_fs, workdir, &env, bridge.as_ref(), program, args),
+        isolation::build_agent_command(
+            &cell_fs,
+            workdir,
+            &env,
+            bridge.as_ref(),
+            !matches!(declaration.provisioner, Provisioner::Oci { .. }),
+            program,
+            args,
+        ),
     );
 
     Ok(ExecutionPlan {
@@ -468,6 +476,7 @@ mod tests {
                 DEFAULT_WORKDIR,
                 &env,
                 None,
+                true,
                 "/bin/echo",
                 &["hi".to_string()],
             ),
