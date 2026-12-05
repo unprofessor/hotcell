@@ -121,9 +121,13 @@ pub fn provision_digest(
 /// the plan builder so a config error fails before anything is displayed,
 /// prompted, or run. (Kinds and their settings are checked when the Cellfile
 /// is parsed.)
-pub fn validate_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<()> {
+pub fn validate_provisioner(spec: &ProvisionerSpec, networked: bool) -> anyhow::Result<()> {
     match spec {
-        ProvisionerSpec::Oci { image } => validate_oci(image, std::env::var_os("PATH").as_deref()),
+        ProvisionerSpec::Oci { image } => validate_oci(
+            image,
+            std::env::var_os("PATH").as_deref(),
+            networked && !cfg!(target_feature = "crt-static"),
+        ),
         ProvisionerSpec::None | ProvisionerSpec::Shell { .. } => Ok(()),
     }
 }
@@ -132,8 +136,14 @@ pub fn validate_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<()> {
 const OCI_TOOLS: &[&str] = &["skopeo", "umoci"];
 
 /// Validate an `oci` provisioner (`ImageCellValidatedEarly`): the image must
-/// be digest-pinned and every tool in [`OCI_TOOLS`] must be on `path`.
-fn validate_oci(image: &str, path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
+/// be digest-pinned and every tool in [`OCI_TOOLS`] must be on `path`. A
+/// networked cell runs this hotcell binary as its forwarder inside the image,
+/// so `dynamic_forwarder` (a dynamically linked hotcell) is refused there.
+fn validate_oci(
+    image: &str,
+    path: Option<&std::ffi::OsStr>,
+    dynamic_forwarder: bool,
+) -> anyhow::Result<()> {
     if !is_digest_pinned(image) {
         anyhow::bail!(
             "oci image `{image}` must be pinned to a digest, e.g. `{image}@sha256:<64 hex digits>`"
@@ -151,6 +161,13 @@ fn validate_oci(image: &str, path: Option<&std::ffi::OsStr>) -> anyhow::Result<(
             missing.join(" and "),
             missing.join(" "),
             missing.join(" "),
+        );
+    }
+    if dynamic_forwarder {
+        anyhow::bail!(
+            "an oci cell with network access needs a statically linked hotcell, because \
+             the image may not have a compatible libc; reinstall with \
+             `cargo install --target x86_64-unknown-linux-musl ...`"
         );
     }
     // shortcut: fetch/unpack are not built yet; this keeps a valid oci cell from reaching the plan.
@@ -382,7 +399,9 @@ mod oci_tests {
 
     #[test]
     fn unpinned_image_is_rejected_before_tools_are_checked() {
-        let err = validate_oci("node:22", None).unwrap_err().to_string();
+        let err = validate_oci("node:22", None, false)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("must be pinned to a digest"), "{err}");
     }
 
@@ -390,7 +409,7 @@ mod oci_tests {
     fn missing_tools_are_all_named() {
         let empty = tempfile::tempdir().unwrap();
         let image = format!("node@sha256:{DIGEST}");
-        let err = validate_oci(&image, Some(empty.path().as_os_str()))
+        let err = validate_oci(&image, Some(empty.path().as_os_str()), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("needs skopeo and umoci on PATH"), "{err}");
@@ -409,7 +428,14 @@ mod oci_tests {
         std::fs::write(decoy.path().join("skopeo"), "").unwrap();
         let path = std::env::join_paths([decoy.path(), bin.path()]).unwrap();
         let image = format!("node@sha256:{DIGEST}");
-        let err = validate_oci(&image, Some(&path)).unwrap_err().to_string();
+        let err = validate_oci(&image, Some(&path), false)
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "the oci provisioner is not implemented yet");
+
+        let err = validate_oci(&image, Some(&path), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs a statically linked hotcell"), "{err}");
     }
 }

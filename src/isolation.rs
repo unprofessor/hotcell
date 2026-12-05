@@ -367,9 +367,8 @@ pub fn build_agent_command(
     arguments.push(Argument::new("--chdir", [workdir.to_string()]));
 
     if let Some(bridge) = bridge {
-        // shortcut: the forwarder is the dynamically linked hotcell binary, so
-        // in an image-rooted cell it needs a compatible libc in the image;
-        // make it static (or run it under the host's loader) before oci ships.
+        // In an image-rooted cell this only runs if hotcell is statically
+        // linked; `validate_oci` refuses a networked oci cell otherwise.
         // Bind-mount the hotcell binary itself read-only as the forwarder
         // supervisor. `current_exe` is the running hotcell; the cell rootfs
         // does not contain it, so we stage it out-of-band (read-only) where

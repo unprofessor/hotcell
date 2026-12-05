@@ -269,7 +269,10 @@ pub fn build_execution_plan(
     let declaration = &cellfile.declaration;
 
     // Fail fast on config errors, before anything is displayed or prompted.
-    crate::provisioning::validate_provisioner(&declaration.provisioner)?;
+    crate::provisioning::validate_provisioner(
+        &declaration.provisioner,
+        !declaration.network.allowed_endpoints.is_empty(),
+    )?;
 
     let workdir = if declaration.workdir.is_empty() {
         DEFAULT_WORKDIR

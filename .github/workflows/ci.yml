@@ -78,26 +78,30 @@ jobs:
           # semvertag needs full history and tags to derive the version.
           fetch-depth: 0
 
+      # musl links statically, so the binary also runs as the forwarder
+      # inside OCI images that lack a compatible glibc.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --target x86_64-unknown-linux-musl
 
       - name: Stage artifact
         run: |
           mkdir -p staging
-          cp target/release/hotcell staging/hotcell
+          cp target/x86_64-unknown-linux-musl/release/hotcell staging/hotcell
           strip --strip-unneeded staging/hotcell || true
-          tar -C staging -czf hotcell-x86_64-unknown-linux-gnu.tar.gz hotcell
-          shasum -a 256 hotcell-x86_64-unknown-linux-gnu.tar.gz > hotcell-x86_64-unknown-linux-gnu.tar.gz.sha256
+          tar -C staging -czf hotcell-x86_64-unknown-linux-musl.tar.gz hotcell
+          shasum -a 256 hotcell-x86_64-unknown-linux-musl.tar.gz > hotcell-x86_64-unknown-linux-musl.tar.gz.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hotcell-x86_64-unknown-linux-gnu
+          name: hotcell-x86_64-unknown-linux-musl
           path: |
-            hotcell-x86_64-unknown-linux-gnu.tar.gz
-            hotcell-x86_64-unknown-linux-gnu.tar.gz.sha256
+            hotcell-x86_64-unknown-linux-musl.tar.gz
+            hotcell-x86_64-unknown-linux-musl.tar.gz.sha256
           if-no-files-found: error
