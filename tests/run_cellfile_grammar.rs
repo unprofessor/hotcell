@@ -228,3 +228,24 @@ provision \"shell\" script=\"./p.sh\" { host-path \"/etc/machine-id\" }
         "no cell state may be created when parsing fails"
     );
 }
+
+/// An oci cell on a host without its image tooling fails before the plan is
+/// shown, naming every missing tool (`ImageCellValidatedEarly`).
+#[test]
+fn an_oci_cell_without_its_tools_names_them() {
+    let image = format!("node@sha256:{}", "0".repeat(64));
+    let (success, stderr) = plan_with_cellfile_env(
+        &format!("provision \"oci\" image=\"{image}\"\n"),
+        &[("PATH", "")],
+        &[],
+    );
+    assert!(
+        !success,
+        "an oci cell without its tools must not run: {stderr}"
+    );
+    assert!(
+        stderr.contains("needs skopeo and umoci on PATH"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("bwrap"), "no plan may be shown: {stderr}");
+}

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Result};
 use shlex::try_quote;
 
-use crate::cellfile::{Cellfile, EnvSource, EnvVar};
+use crate::cellfile::{Cellfile, EnvSource, EnvVar, Provisioner};
 use crate::isolation::{self, AgentBridge, Argument, BRIDGE_DIR};
 use crate::state;
 
@@ -312,16 +312,16 @@ pub fn build_execution_plan(
     // resolve against the Cellfile's OWN directory, not the state root —
     // `--cell` may have relocated the latter.
     let cell_fs = isolation::absolutize(&state::fs_dir(&cellfile.directory, name));
-    let provisioning = if provisioning_will_run && declaration.provisioner.kind == "shell" {
-        let script_rel = crate::provisioning::resolve_provision_script(
-            &cellfile.file_directory,
-            &declaration.provisioner,
-        )?;
+    let provisioning = if let (true, Provisioner::Shell { script, host_paths }) =
+        (provisioning_will_run, &declaration.provisioner)
+    {
+        let script_rel =
+            crate::provisioning::resolve_provision_script(&cellfile.file_directory, script)?;
         let control_env = crate::provisioning::provision_control_env(declaration, workdir);
         let arguments = isolation::build_provisioning_command(
             &cell_fs,
             &cellfile.file_directory,
-            &declaration.provisioner.host_paths,
+            host_paths,
             &control_env,
             &script_rel,
         );
@@ -349,7 +349,8 @@ pub fn build_execution_plan(
     Ok(ExecutionPlan {
         cell_fs,
         workdir: workdir.to_string(),
-        provisioning_skipped: !provisioning_will_run && declaration.provisioner.kind == "shell",
+        provisioning_skipped: !provisioning_will_run
+            && matches!(declaration.provisioner, Provisioner::Shell { .. }),
         provisioning,
         agent,
         bridge,

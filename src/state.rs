@@ -27,7 +27,6 @@ use crate::cellfile::{CellDeclaration, Cellfile};
 /// Config defaults from the specification.
 pub const DEFAULT_CELL_NAME: &str = "default";
 pub const STATE_DIR: &str = ".cell";
-pub const DEFAULT_PROVISIONER_KIND: &str = "none";
 
 const PROVISIONED_AS_FILE: &str = "provisioned_as.json";
 const FAILED_MARKER: &str = "failed";

@@ -106,24 +106,27 @@ pub struct EnvVar {
 }
 
 /// `Provisioner` value type: declares which provisioner brings the cell's
-/// environment into being. `kind` is an open set; `script` is the path to the
-/// provisioning script (relative to the Cellfile directory), used only by the
-/// `"shell"` kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Provisioner {
-    pub kind: String,
-    pub script: Option<String>,
-    pub host_paths: Vec<String>,
-}
-
-impl Default for Provisioner {
-    fn default() -> Self {
-        Self {
-            kind: crate::state::DEFAULT_PROVISIONER_KIND.to_string(),
-            script: None,
-            host_paths: Vec::new(),
-        }
-    }
+/// environment into being. Each kind carries only the settings it uses.
+///
+/// Serialized with the kind as a `"kind"` tag, so a `provisioned_as.json`
+/// written when this was a struct (`{"kind": "shell", "script": ..., ...}`)
+/// still loads; the old `null`/empty fields of other kinds are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Provisioner {
+    /// `provision "none"` (or no `provision` node): nothing to provision.
+    #[default]
+    None,
+    /// `provision "shell" script="..." { host-path "..." }`: run `script`
+    /// (relative to the Cellfile directory) in the provisioning sandbox, with
+    /// read-only access to `host_paths`.
+    Shell {
+        script: String,
+        host_paths: Vec<String>,
+    },
+    /// `provision "oci" image="..."`: a digest-pinned image reference whose
+    /// filesystem becomes the cell's root.
+    Oci { image: String },
 }
 
 /// `CellDeclaration` value type: the full content of a Cellfile.
@@ -305,20 +308,36 @@ impl FirstSeen {
     }
 }
 
-/// Parse `provision "kind" script="..." { host-path "..." }`.
+/// Parse `provision "none"`, `provision "shell" script="..." { host-path
+/// "..." }` or `provision "oci" image="..."`. A property or child that belongs
+/// to another kind is an error, not silently ignored.
 fn parse_provision(node: &KdlNode, text: &str, path: &Path) -> anyhow::Result<Provisioner> {
     let kind = only_string_argument(node, "provision", text, path)?;
-    let mut provisioner = Provisioner {
-        kind,
-        script: None,
-        host_paths: Vec::new(),
-    };
+    if !matches!(kind.as_str(), "none" | "shell" | "oci") {
+        return Err(error_at(
+            path,
+            text,
+            node,
+            format!("unknown provisioner kind: {kind}"),
+        ));
+    }
 
+    let mut script = None;
+    let mut image = None;
     for entry in properties(node) {
-        let name = property_name(entry);
-        match name {
-            "script" => provisioner.script = Some(string_value(entry, "script", text, path)?),
-            other => {
+        let slot = match (kind.as_str(), property_name(entry)) {
+            ("shell", "script") => &mut script,
+            ("oci", "image") => &mut image,
+            (_, name @ ("script" | "image")) => {
+                let owner = if name == "script" { "shell" } else { "oci" };
+                return Err(error_at(
+                    path,
+                    text,
+                    entry,
+                    format!("`{name}` is only valid on `provision \"{owner}\"`"),
+                ));
+            }
+            (_, other) => {
                 return Err(error_at(
                     path,
                     text,
@@ -326,22 +345,27 @@ fn parse_provision(node: &KdlNode, text: &str, path: &Path) -> anyhow::Result<Pr
                     format!("unknown property `{other}` on `provision`"),
                 ))
             }
-        }
+        };
+        *slot = Some(string_value(entry, property_name(entry), text, path)?);
     }
 
+    let mut host_paths = Vec::new();
     if let Some(children) = node.children() {
         for child in children.nodes() {
             reject_annotations(child, text, path)?;
             match child.name().value() {
-                "host-path" => {
+                "host-path" if kind == "shell" => {
                     reject_children(child, text, path)?;
                     reject_properties(child, text, path)?;
-                    provisioner.host_paths.push(only_string_argument(
-                        child,
-                        "host-path",
-                        text,
+                    host_paths.push(only_string_argument(child, "host-path", text, path)?);
+                }
+                "host-path" => {
+                    return Err(error_at(
                         path,
-                    )?);
+                        text,
+                        child,
+                        "`host-path` is only valid inside `provision \"shell\"`",
+                    ))
                 }
                 unknown => {
                     return Err(error_at(
@@ -354,7 +378,31 @@ fn parse_provision(node: &KdlNode, text: &str, path: &Path) -> anyhow::Result<Pr
             }
         }
     }
-    Ok(provisioner)
+
+    match kind.as_str() {
+        "shell" => Ok(Provisioner::Shell {
+            script: script.ok_or_else(|| {
+                error_at(
+                    path,
+                    text,
+                    node,
+                    "shell provisioner requires a `script=\"...\"` property on the `provision` node",
+                )
+            })?,
+            host_paths,
+        }),
+        "oci" => Ok(Provisioner::Oci {
+            image: image.ok_or_else(|| {
+                error_at(
+                    path,
+                    text,
+                    node,
+                    "oci provisioner requires an `image=\"...\"` property on the `provision` node",
+                )
+            })?,
+        }),
+        _ => Ok(Provisioner::None),
+    }
 }
 
 /// Parse `env NAME="value"` (a literal) or `env NAME` (a passthrough).
@@ -769,7 +817,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("Cellfile"), "").unwrap();
         let d = Cellfile::read(t.path()).unwrap();
-        assert_eq!(d.declaration.provisioner.kind, "none");
+        assert_eq!(d.declaration.provisioner, Provisioner::None);
         assert!(d.declaration.environment.is_empty());
         assert!(d.declaration.network.allowed_endpoints.is_empty());
         assert!(d.declaration.workdir.is_empty());
@@ -797,11 +845,12 @@ net {
 }
 "#;
         let decl = parse(text, &dir()).unwrap();
-        assert_eq!(decl.provisioner.kind, "shell");
-        assert_eq!(decl.provisioner.script.as_deref(), Some("./provision.sh"));
         assert_eq!(
-            decl.provisioner.host_paths,
-            vec!["~/.nvm/versions/node", "~/.cargo"]
+            decl.provisioner,
+            Provisioner::Shell {
+                script: "./provision.sh".to_string(),
+                host_paths: vec!["~/.nvm/versions/node".into(), "~/.cargo".into()],
+            }
         );
         assert_eq!(decl.workdir, "/work");
         assert_eq!(
@@ -839,8 +888,7 @@ net {
     fn provision_none_and_empty_document_agree() {
         let explicit = parse("provision \"none\"\n", &dir()).unwrap();
         assert_eq!(explicit, parse("", &dir()).unwrap());
-        assert_eq!(explicit.provisioner.kind, "none");
-        assert!(explicit.provisioner.script.is_none());
+        assert_eq!(explicit.provisioner, Provisioner::None);
     }
 
     #[test]
@@ -1047,8 +1095,11 @@ net {
 ";
         let decl = parse(text, &dir()).unwrap();
         assert_eq!(
-            decl.provisioner.host_paths,
-            vec!["/etc/hostname", "/etc/machine-id"]
+            decl.provisioner,
+            Provisioner::Shell {
+                script: "./p.sh".to_string(),
+                host_paths: vec!["/etc/hostname".into(), "/etc/machine-id".into()],
+            }
         );
         assert_eq!(
             decl.environment,
@@ -1161,6 +1212,79 @@ net {
         assert!(
             first_line.contains("looks like the old `key = value` Cellfile format"),
             "hint should lead; first line was `{first_line}`\nfull:\n{message}"
+        );
+    }
+
+    #[test]
+    fn oci_parses_its_image() {
+        let decl = parse("provision \"oci\" image=\"node@sha256:abc\"\n", &dir()).unwrap();
+        assert_eq!(
+            decl.provisioner,
+            Provisioner::Oci {
+                image: "node@sha256:abc".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn provision_settings_belong_to_their_own_kind() {
+        let cases = [
+            (
+                "provision \"shell\" script=\"./p\" image=\"x\"\n",
+                "`image` is only valid on `provision \"oci\"`",
+            ),
+            (
+                "provision \"oci\" image=\"x\" script=\"./p\"\n",
+                "`script` is only valid on `provision \"shell\"`",
+            ),
+            (
+                "provision \"none\" script=\"./p\"\n",
+                "`script` is only valid on `provision \"shell\"`",
+            ),
+            (
+                "provision \"oci\" image=\"x\" { host-path \"/etc\" }\n",
+                "`host-path` is only valid inside `provision \"shell\"`",
+            ),
+            (
+                "provision \"none\" { host-path \"/etc\" }\n",
+                "`host-path` is only valid inside `provision \"shell\"`",
+            ),
+            ("provision \"oci\"\n", "oci provisioner requires an `image="),
+            (
+                "provision \"shell\"\n",
+                "shell provisioner requires a `script=",
+            ),
+            (
+                "provision \"frob\" script=\"./p\"\n",
+                "unknown provisioner kind: frob",
+            ),
+        ];
+        for (text, expected) in cases {
+            let message = parse(text, &dir()).unwrap_err().to_string();
+            assert!(message.contains(expected), "{text:?} -> {message}");
+        }
+    }
+
+    #[test]
+    fn provisioned_as_records_from_the_struct_era_still_load() {
+        let none: Provisioner =
+            serde_json::from_str(r#"{"kind":"none","script":null,"host_paths":[]}"#).unwrap();
+        assert_eq!(none, Provisioner::None);
+        let shell: Provisioner = serde_json::from_str(
+            r#"{"kind":"shell","script":"./p.sh","host_paths":["/etc/hostname"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shell,
+            Provisioner::Shell {
+                script: "./p.sh".to_string(),
+                host_paths: vec!["/etc/hostname".to_string()],
+            }
+        );
+        // And a shell record is written in exactly the old shape.
+        assert_eq!(
+            serde_json::to_string(&shell).unwrap(),
+            r#"{"kind":"shell","script":"./p.sh","host_paths":["/etc/hostname"]}"#
         );
     }
 }

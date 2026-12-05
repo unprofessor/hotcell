@@ -84,19 +84,14 @@ pub fn workdir_host_path(cell_root: &Path, workdir: &str) -> PathBuf {
 
 /// Select a provisioner implementation for the declared spec.
 pub fn select_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<Box<dyn Provisioner>> {
-    match spec.kind.as_str() {
-        state::DEFAULT_PROVISIONER_KIND => Ok(Box::new(NoneProvisioner)),
-        "shell" => {
-            let script = spec.script.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                "shell provisioner requires a `script=\"...\"` property on the `provision` node"
-            )
-            })?;
-            Ok(Box::new(ScriptProvisioner {
-                script: PathBuf::from(script),
-            }))
+    match spec {
+        ProvisionerSpec::None => Ok(Box::new(NoneProvisioner)),
+        ProvisionerSpec::Shell { script, .. } => Ok(Box::new(ScriptProvisioner {
+            script: PathBuf::from(script),
+        })),
+        ProvisionerSpec::Oci { .. } => {
+            anyhow::bail!("the oci provisioner is not implemented yet")
         }
-        other => Err(anyhow::anyhow!("unknown provisioner kind: {other}")),
     }
 }
 
@@ -107,16 +102,13 @@ pub fn select_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<Box<dyn Prov
 /// bytes — the thing the provisioner actually executes. For the `none`
 /// provisioner there is no script, so the digest is `None`; a matching
 /// `None` still lets a re-run skip provisioning when the declaration is
-/// unchanged. Returns `None` (rather than erroring) when the script path is
-/// not set, so callers can decide how to handle a missing script.
+/// unchanged. An `oci` image is identified by its digest-pinned reference,
+/// which is already part of the declaration, so it has no digest here either.
 pub fn provision_digest(
     cellfile_directory: &Path,
     spec: &ProvisionerSpec,
 ) -> anyhow::Result<Option<String>> {
-    if spec.kind != "shell" {
-        return Ok(None);
-    }
-    let Some(script) = spec.script.as_ref() else {
+    let ProvisionerSpec::Shell { script, .. } = spec else {
         return Ok(None);
     };
     let path = cellfile_directory.join(script);
@@ -125,29 +117,71 @@ pub fn provision_digest(
     Ok(Some(format!("{:x}", digest)))
 }
 
-/// Validate the declared provisioner kind. Read-only; called by the plan
-/// builder so a config error fails before anything is displayed, prompted,
-/// or run.
+/// Validate the declared provisioner against the host. Read-only; called by
+/// the plan builder so a config error fails before anything is displayed,
+/// prompted, or run. (Kinds and their settings are checked when the Cellfile
+/// is parsed.)
 pub fn validate_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<()> {
-    match spec.kind.as_str() {
-        state::DEFAULT_PROVISIONER_KIND | "shell" => Ok(()),
-        other => Err(anyhow::anyhow!("unknown provisioner kind: {other}")),
+    match spec {
+        ProvisionerSpec::Oci { image } => validate_oci(image, std::env::var_os("PATH").as_deref()),
+        ProvisionerSpec::None | ProvisionerSpec::Shell { .. } => Ok(()),
     }
+}
+
+/// Host tools the `oci` provisioner runs: `skopeo` fetches, `umoci` unpacks.
+const OCI_TOOLS: &[&str] = &["skopeo", "umoci"];
+
+/// Validate an `oci` provisioner (`ImageCellValidatedEarly`): the image must
+/// be digest-pinned and every tool in [`OCI_TOOLS`] must be on `path`.
+fn validate_oci(image: &str, path: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
+    if !is_digest_pinned(image) {
+        anyhow::bail!(
+            "oci image `{image}` must be pinned to a digest, e.g. `{image}@sha256:<64 hex digits>`"
+        );
+    }
+    let missing: Vec<&str> = OCI_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| !on_path(tool, path))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "the oci provisioner needs {} on PATH; install with your package manager, \
+             e.g. `apt install {}` or `dnf install {}`",
+            missing.join(" and "),
+            missing.join(" "),
+            missing.join(" "),
+        );
+    }
+    // shortcut: fetch/unpack are not built yet; this keeps a valid oci cell from reaching the plan.
+    anyhow::bail!("the oci provisioner is not implemented yet")
+}
+
+/// True when `image` ends in `@sha256:` plus 64 lowercase hex digits.
+// shortcut: sha256 only; accept other OCI digest algorithms if anyone needs them.
+fn is_digest_pinned(image: &str) -> bool {
+    image.rsplit_once("@sha256:").is_some_and(|(name, hex)| {
+        !name.is_empty()
+            && hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// True when an executable file named `tool` is in a directory of `path`.
+fn on_path(tool: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    path.into_iter().flat_map(std::env::split_paths).any(|dir| {
+        std::fs::metadata(dir.join(tool))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Resolve and validate the shell provisioner's script, returning the
 /// Cellfile-relative path used inside the sandbox. Enforces the checks the
 /// shell provisioner used to perform at execution time (relative path,
 /// exists, executable) so the plan fails fast, before display and prompt.
-pub fn resolve_provision_script(
-    cellfile_directory: &Path,
-    spec: &ProvisionerSpec,
-) -> anyhow::Result<String> {
-    let script = spec.script.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "shell provisioner requires a `script=\"...\"` property on the `provision` node"
-        )
-    })?;
+pub fn resolve_provision_script(cellfile_directory: &Path, script: &str) -> anyhow::Result<String> {
     let script_path = Path::new(script);
     if script_path.is_absolute() {
         anyhow::bail!(
@@ -322,5 +356,60 @@ impl Provisioner for ScriptProvisioner {
         }
 
         ProvisionOutcome::Succeeded(declaration.clone())
+    }
+}
+
+#[cfg(test)]
+mod oci_tests {
+    use super::*;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn digest_pinning() {
+        assert!(is_digest_pinned(&format!(
+            "docker.io/library/node:22@sha256:{DIGEST}"
+        )));
+        assert!(is_digest_pinned(&format!("node@sha256:{DIGEST}")));
+        assert!(!is_digest_pinned("docker.io/library/node:22"));
+        assert!(!is_digest_pinned(&format!("@sha256:{DIGEST}")));
+        assert!(!is_digest_pinned(&format!("node@sha256:{}", &DIGEST[1..])));
+        assert!(!is_digest_pinned(&format!(
+            "node@sha256:{}",
+            DIGEST.to_uppercase()
+        )));
+    }
+
+    #[test]
+    fn unpinned_image_is_rejected_before_tools_are_checked() {
+        let err = validate_oci("node:22", None).unwrap_err().to_string();
+        assert!(err.contains("must be pinned to a digest"), "{err}");
+    }
+
+    #[test]
+    fn missing_tools_are_all_named() {
+        let empty = tempfile::tempdir().unwrap();
+        let image = format!("node@sha256:{DIGEST}");
+        let err = validate_oci(&image, Some(empty.path().as_os_str()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs skopeo and umoci on PATH"), "{err}");
+    }
+
+    #[test]
+    fn present_tools_pass_the_check() {
+        let bin = tempfile::tempdir().unwrap();
+        for tool in OCI_TOOLS {
+            let p = bin.path().join(tool);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A non-executable decoy earlier on PATH must not count.
+        let decoy = tempfile::tempdir().unwrap();
+        std::fs::write(decoy.path().join("skopeo"), "").unwrap();
+        let path = std::env::join_paths([decoy.path(), bin.path()]).unwrap();
+        let image = format!("node@sha256:{DIGEST}");
+        let err = validate_oci(&image, Some(&path)).unwrap_err().to_string();
+        assert_eq!(err, "the oci provisioner is not implemented yet");
     }
 }
