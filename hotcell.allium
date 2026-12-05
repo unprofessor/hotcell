@@ -88,25 +88,13 @@ value EnvVar {
 }
 
 value Provisioner {
-    -- Declares which provisioner brings the cell's environment into being.
-    -- kind is an open set; the spec does not prescribe what a provisioner of
-    -- a given kind does, only that one is selected from the declaration and
-    -- that it reports success or failure. "none" is a no-op; "shell" runs
-    -- the script at `script` (relative to the Cellfile directory); "oci"
-    -- fetches the image at `image` and unpacks it as the cell's root. The
-    -- image reference is pinned to a content digest (see ImageCellValidatedEarly),
-    -- so the reference itself identifies the image and a changed digest makes
-    -- the cell stale through provisioning_identity.
-    --
-    -- host_paths are host filesystem paths the provisioner may read
-    -- (read-only) while provisioning — e.g. a language runtime tree to copy
-    -- into the cell. They are the provisioner's bootstrap allowance and are
-    -- never visible to the agent. See the ProvisioningRuntime surface's
-    -- BootstrapRiskProfile guarantee.
-    kind: String
-    script: String?      -- set only when kind = "shell"; relative to the Cellfile directory
-    image: String?       -- set only when kind = "oci"; a digest-pinned reference
-    host_paths: Set<String>
+    -- Declares which provisioner brings the cell's environment into being:
+    -- exactly one of the variants below, each carrying only the settings
+    -- that kind uses. The spec does not prescribe how a provisioner does its
+    -- work, only that one is selected from the declaration and that it
+    -- reports success or failure. A Cellfile that declares no provisioner
+    -- gets a NoneProvisioner.
+    kind: NoneProvisioner | ShellProvisioner | OciProvisioner
 }
 
 value RepoSlot {
@@ -182,6 +170,31 @@ enum EnvSource {
 -- Entities and Variants
 ------------------------------------------------------------
 
+variant NoneProvisioner : Provisioner {
+    -- The no-op provisioner: leaves the cell empty but for its workdir.
+}
+
+variant ShellProvisioner : Provisioner {
+    -- Runs `script` (relative to the Cellfile directory) in the provisioning
+    -- sandbox to seed the cell's filesystem.
+    --
+    -- host_paths are host filesystem paths the script may read (read-only)
+    -- while provisioning, e.g. a language runtime tree to copy into the
+    -- cell. They are the provisioner's bootstrap allowance and are never
+    -- visible to the agent. See the ProvisioningRuntime surface's
+    -- BootstrapRiskProfile guarantee.
+    script: String
+    host_paths: Set<String>
+}
+
+variant OciProvisioner : Provisioner {
+    -- Fetches the image at `image` and unpacks it as the cell's root. The
+    -- reference is pinned to a content digest (see ImageCellValidatedEarly),
+    -- so the reference itself identifies the image and a changed digest
+    -- makes the cell stale through provisioning_identity.
+    image: String
+}
+
 entity Cell {
     -- Identity is the pair (Cellfile, name). The Cellfile does not define
     -- names; the name is a developer-chosen label, defaulting to "default",
@@ -230,8 +243,8 @@ entity Cell {
     -- provisioning time. Used to detect that the script a cell was
     -- provisioned with is unchanged, so a re-run can skip re-provisioning
     -- (see provisioner_inputs_unchanged). null for provisioners with no
-    -- script (kind = "none" or "oci"; an oci image is already identified by
-    -- its digest-pinned reference).
+    -- script (NoneProvisioner, or OciProvisioner, whose image is already
+    -- identified by its digest-pinned reference).
     provisioned_script_digest: String? when status = provisioned
 
     -- The program and arguments to run once provisioning completes. Carried
@@ -261,7 +274,7 @@ entity Cell {
     -- last provisioned. provisioner_digest(provisioner, directory) is a
     -- black box function returning a fingerprint of the provisioner's script
     -- content at {directory}/{script}, or null when the provisioner has no
-    -- script (kind = "none"); it is pure and deterministic for the same
+    -- script (anything but a ShellProvisioner); it is pure and deterministic for the same
     -- inputs within a rule execution. For a no-script provisioner both sides
     -- are null, so this is true. Combined with is_current, this is the
     -- condition under which re-provisioning would only reproduce the same
@@ -338,7 +351,6 @@ config {
     workdir: String = "/work"
     default_cell_name: String = "default"
     state_dir: String = ".cell"
-    default_provisioner_kind: String = "none"
 
     -- Name of the remote a shadow installs in the operator's repository. The
     -- cell's own view of the same repository is always "origin", so the two
@@ -557,7 +569,7 @@ surface Cleanroom {
         -- image-rooted cell does not get even that: see ImageIsTheRoot.
 
     @guarantee ImageIsTheRoot
-        -- In a cell provisioned from an OCI image (provisioner.kind = "oci"),
+        -- In a cell provisioned from an OCI image (provisioner.kind = OciProvisioner),
         -- the image's filesystem is the cell's root and no host base system
         -- directory is layered over it: the agent sees the image's userland,
         -- not the host's. The image's own runtime configuration (environment,
@@ -616,12 +628,11 @@ surface DeveloperCLI {
         RunCell(cwd, name, program, args, provisioner_override?)
             -- name defaults to config.default_cell_name when omitted.
             -- provisioner_override, when given, replaces the Cellfile's
-            -- declared provisioner (kind and, for "shell", the script path;
-            -- for "oci", the image reference)
-            -- for this run only; the Cellfile's declared provisioner.host_paths
-            -- are preserved. The override is a one-shot deviation, so the
-            -- recorded provisioned_as reflects it and a subsequent run without
-            -- the override re-provisions.
+            -- declared provisioner (its variant and that variant's settings)
+            -- for this run only; a ShellProvisioner override keeps the
+            -- Cellfile's declared host_paths. The override is a one-shot
+            -- deviation, so the recorded provisioned_as reflects it and a
+            -- subsequent run without the override re-provisions.
         DestroyCellCommand(cell, force)
             when cell.cellfile = cwd
             -- force overrides the refusal to destroy unfetched work. It does
@@ -750,7 +761,7 @@ surface ProvisioningRuntime {
 
     @guarantee HostPathsStaged
         -- Host paths the provisioner may read (the Cellfile directory and
-        -- provisioner.host_paths) are bind-mounted under a neutral staging
+        -- a ShellProvisioner's host_paths) are bind-mounted under a neutral staging
         -- prefix inside the provisioning sandbox, not at their original host
         -- paths. This prevents the sandbox runtime from leaving a skeleton of
         -- the host's directory structure (e.g. /home/<user>/...) in the cell
@@ -760,7 +771,7 @@ surface ProvisioningRuntime {
     @guarantee BootstrapRiskProfile
         -- The provisioner runs a trusted, developer-authored process and so
         -- carries a broader risk profile than the agent: read-only access to
-        -- the host paths declared in `provisioner.host_paths` (to install
+        -- the host paths a ShellProvisioner declares in `host_paths` (to install
         -- tools from) and network egress (to fetch packages). The agent, by
         -- contrast, runs under the Cleanroom profile with no host-path access
         -- and firewall-enforced network. This asymmetry is the core of the
@@ -788,8 +799,7 @@ surface ProvisioningRuntime {
         -- system and container configuration (including the signature trust
         -- policy and registry settings) and to the operator's registry login,
         -- and write access only to a host-side image store outside the cell
-        -- rootfs. It never sees the cell rootfs, the Cellfile directory or
-        -- provisioner.host_paths.
+        -- rootfs. It never sees the cell rootfs or the Cellfile directory.
 
     @guarantee RegistryCredentialsStayOutOfCell
         -- Registry credentials come only from the operator's existing registry
