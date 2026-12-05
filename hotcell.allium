@@ -49,9 +49,10 @@ external entity ProvisioningProcess {
     -- pluggable: the Cellfile declares which provisioner kind to use, and the
     -- spec does not prescribe how a given kind provisions — only that it
     -- reports success or failure as outcomes. Known kinds: "none" (a no-op
-    -- provisioner that leaves the cell empty) and "script" (execute a shell
-    -- script that seeds the cell's filesystem). Further kinds may be added
-    -- without changing this contract.
+    -- provisioner that leaves the cell empty), "shell" (execute a shell
+    -- script that seeds the cell's filesystem) and "oci" (make an OCI image's
+    -- filesystem the cell's root). Further kinds may be added without
+    -- changing this contract.
 }
 
 ------------------------------------------------------------
@@ -90,8 +91,12 @@ value Provisioner {
     -- Declares which provisioner brings the cell's environment into being.
     -- kind is an open set; the spec does not prescribe what a provisioner of
     -- a given kind does, only that one is selected from the declaration and
-    -- that it reports success or failure. "none" is a no-op; "script" runs
-    -- the script at `script` (relative to the Cellfile directory).
+    -- that it reports success or failure. "none" is a no-op; "shell" runs
+    -- the script at `script` (relative to the Cellfile directory); "oci"
+    -- fetches the image at `image` and unpacks it as the cell's root. The
+    -- image reference is pinned to a content digest (see ImageCellValidatedEarly),
+    -- so the reference itself identifies the image and a changed digest makes
+    -- the cell stale through provisioning_identity.
     --
     -- host_paths are host filesystem paths the provisioner may read
     -- (read-only) while provisioning — e.g. a language runtime tree to copy
@@ -99,7 +104,8 @@ value Provisioner {
     -- never visible to the agent. See the ProvisioningRuntime surface's
     -- BootstrapRiskProfile guarantee.
     kind: String
-    script: String?
+    script: String?      -- set only when kind = "shell"; relative to the Cellfile directory
+    image: String?       -- set only when kind = "oci"; a digest-pinned reference
     host_paths: Set<String>
 }
 
@@ -224,7 +230,8 @@ entity Cell {
     -- provisioning time. Used to detect that the script a cell was
     -- provisioned with is unchanged, so a re-run can skip re-provisioning
     -- (see provisioner_inputs_unchanged). null for provisioners with no
-    -- script (kind = "none").
+    -- script (kind = "none" or "oci"; an oci image is already identified by
+    -- its digest-pinned reference).
     provisioned_script_digest: String? when status = provisioned
 
     -- The program and arguments to run once provisioning completes. Carried
@@ -546,7 +553,16 @@ surface Cleanroom {
         -- (language runtimes, agent binaries, skills, agent config); only
         -- read-only base system directories and the cell's own filesystem are
         -- visible. A provisioned cell is reproducible from its Cellfile — no
-        -- host state leaks in beyond the shared read-only base system.
+        -- host state leaks in beyond the shared read-only base system. An
+        -- image-rooted cell does not get even that: see ImageIsTheRoot.
+
+    @guarantee ImageIsTheRoot
+        -- In a cell provisioned from an OCI image (provisioner.kind = "oci"),
+        -- the image's filesystem is the cell's root and no host base system
+        -- directory is layered over it: the agent sees the image's userland,
+        -- not the host's. The image's own runtime configuration (environment,
+        -- working directory, user, entrypoint) is not applied; the declaration
+        -- stays authoritative for what the agent receives.
 
     @guarantee NetworkFirewall
         -- The agent can only reach endpoints in the cell's provisioned
@@ -600,7 +616,8 @@ surface DeveloperCLI {
         RunCell(cwd, name, program, args, provisioner_override?)
             -- name defaults to config.default_cell_name when omitted.
             -- provisioner_override, when given, replaces the Cellfile's
-            -- declared provisioner (kind and, for "script", the script path)
+            -- declared provisioner (kind and, for "shell", the script path;
+            -- for "oci", the image reference)
             -- for this run only; the Cellfile's declared provisioner.host_paths
             -- are preserved. The override is a one-shot deviation, so the
             -- recorded provisioned_as reflects it and a subsequent run without
@@ -654,6 +671,13 @@ surface DeveloperCLI {
         -- developer until the cell is destroyed. The cell's filesystem is
         -- backed by the state directory, so agent-produced files live
         -- alongside other cell state.
+
+    @guarantee ImageCellValidatedEarly
+        -- An oci provisioner whose image reference is not pinned to a content
+        -- digest is rejected when the Cellfile is read, as is one on a host
+        -- missing the tooling needed to fetch and unpack images. Either is
+        -- reported before the execution plan is displayed and before anything
+        -- runs. Cells of other kinds need no such tooling.
 
     @guarantee BindableCellOrEarlyFailure
         -- A declared repo slot is a requirement. If any slot has no binding on
@@ -720,7 +744,9 @@ surface ProvisioningRuntime {
         -- The provisioner executes inside the cell's isolated filesystem,
         -- writing into the same rootfs the agent will later see. It does not
         -- run directly on the host; it is sandboxed just as the agent is, but
-        -- under a different permissions profile.
+        -- under a different permissions profile. The one step that writes
+        -- outside the rootfs, an oci provisioner's image fetch, is sandboxed
+        -- too (see ImageFetchIsolated).
 
     @guarantee HostPathsStaged
         -- Host paths the provisioner may read (the Cellfile directory and
@@ -755,6 +781,36 @@ surface ProvisioningRuntime {
         -- host config through its provision.host_path binds. This keeps the
         -- provisioner's bootstrap tooling intact while the agent gets a clean,
         -- declared-only environment.
+
+    @guarantee ImageFetchIsolated
+        -- An oci provisioner fetches its image in a sandbox of its own, not in
+        -- the cell: it has network egress, read-only access to the host's base
+        -- system and container configuration (including the signature trust
+        -- policy and registry settings) and to the operator's registry login,
+        -- and write access only to a host-side image store outside the cell
+        -- rootfs. It never sees the cell rootfs, the Cellfile directory or
+        -- provisioner.host_paths.
+
+    @guarantee RegistryCredentialsStayOutOfCell
+        -- Registry credentials come only from the operator's existing registry
+        -- login on this host, never from the Cellfile, and are visible only to
+        -- the fetch. They appear in no execution plan, are written to no cell
+        -- state, and never reach the unpack, any provision script, or the
+        -- agent. A login that delegates to an external credential helper is
+        -- not supported: provisioning fails and says so, rather than widening
+        -- the fetch sandbox to reach the helper.
+
+    @guarantee ImageTrustPolicyEnforced
+        -- Every fetch is subject to the host's container signature trust
+        -- policy. An image the policy rejects, or a host with no policy, fails
+        -- provisioning; hotcell never bypasses the policy to make a fetch
+        -- succeed.
+
+    @guarantee ImageUnpackConfined
+        -- The fetched image is unpacked in a separate sandbox with no network,
+        -- read-only access to the image store, and write access only to the
+        -- cell rootfs. Paths and links inside the image cannot cause a write
+        -- outside the cell, whatever the image contains.
 }
 
 -- The sandbox runtime reports program exit. This is not a developer action;
@@ -785,4 +841,7 @@ open question "When a session is terminated, does it reach the same 'completed' 
 open question "Network policy granularity: hostname/domain allowlist is sufficient for v1, but further research is needed on whether port-level restrictions, protocol restrictions, or path-level restrictions are required for real-world agent workflows"
 open question "provisioning_identity excludes the whole environment, which is only sound once nothing in provisioning reads that environment. ProvisionerCleanEnvironment still sets the provisioner's HOME from the agent's declared env.HOME, so until that coupling is cut, a change to HOME can alter the rootfs a provisioner produces while leaving the cell fresh. The chosen resolution is to give provisioning its own declared home rather than special-case HOME in identity; this specification describes the state after that change. Are there other provisioning inputs drawn from the agent's declared environment that the same argument would cover?"
 open question "Does boundary inspection of exchanged content (scanning or sanitising what crosses in either direction) belong in this contract, or does it remain outside the specification until a concrete policy exists? v1 assumes the latter and deliberately says nothing about it."
+open question "Should an oci cell be able to run a provision script on top of its image (as a Dockerfile's RUN follows its FROM), with the script running in the image-rooted cell rather than on the host's base system? v1 offers the image alone."
+open question "Should an oci image reference be allowed to name a tag rather than a digest, resolved to a digest when the plan is built and recorded for staleness? v1 requires a digest so a cell's identity never moves under it."
+open question "Should registry logins that delegate to an external credential helper (cloud providers' docker-credential-* helpers, OS keyrings) be supported, and how narrowly can the fetch sandbox be widened to reach one? v1 refuses them."
 open question "Can a provisioner mutate the declaration during provisioning (e.g. inject environment variables it discovered), or is the declaration strictly authoritative and the provisioner only seeds the filesystem? v1 assumes the latter."
