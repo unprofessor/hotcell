@@ -20,11 +20,7 @@ fn a_resolved_secret_value_is_absent_from_the_state_file() {
     let secret_value = "sk-super-secret-value-do-not-persist";
 
     let dir = TempDir::new().expect("create temp dir");
-    fs::write(
-        dir.path().join("Cellfile"),
-        "secret HOTCELL_TEST_SECRET\n",
-    )
-    .expect("write Cellfile");
+    fs::write(dir.path().join("Cellfile"), "secret HOTCELL_TEST_SECRET\n").expect("write Cellfile");
 
     let output = Command::new(hotcell_bin())
         .current_dir(dir.path())

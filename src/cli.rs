@@ -240,7 +240,11 @@ fn run_cell(
     for (host, _) in &plan.volumes {
         std::fs::create_dir_all(host)?;
     }
-    if !plan.volumes.iter().any(|(_, target)| *target == plan.workdir) {
+    if !plan
+        .volumes
+        .iter()
+        .any(|(_, target)| *target == plan.workdir)
+    {
         std::fs::create_dir_all(crate::provisioning::workdir_host_path(
             &plan.cell_fs,
             &plan.workdir,

@@ -61,9 +61,7 @@ fn skip_if_no_python3() -> bool {
 /// given temp dir. `net_allow_lines` becomes the body of the `net` block —
 /// one or more `allow "host" port=N` lines.
 fn write_cellfile(dir: &TempDir, net_allow_lines: &str) {
-    let mut content = String::from(
-        "provision \"shell\" script=\"./provision.sh\"\n",
-    );
+    let mut content = String::from("provision \"shell\" script=\"./provision.sh\"\n");
     if !net_allow_lines.is_empty() {
         content.push_str(&format!("net {{\n    {net_allow_lines}\n}}\n"));
     }

@@ -404,9 +404,7 @@ pub fn provision(
     isolation::clean_staging(&cell_root);
     if matches!(outcome, ProvisionOutcome::Succeeded(_)) {
         for target in hidden_by_volumes(&cell_root, &plan.volumes) {
-            eprintln!(
-                "warning: volume mount hides image files in {target}"
-            );
+            eprintln!("warning: volume mount hides image files in {target}");
         }
     }
     Ok(outcome)

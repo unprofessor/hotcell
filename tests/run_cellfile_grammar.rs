@@ -98,11 +98,8 @@ fn passthrough_and_secret_vars_resolve_from_the_host_environment() {
 /// full and there is no redaction footer.
 #[test]
 fn a_plan_without_secrets_shows_every_value_and_no_footer() {
-    let (success, stderr) = plan_with_cellfile_env(
-        "env PI_PROVIDER\n",
-        &[("PI_PROVIDER", "anthropic")],
-        &[],
-    );
+    let (success, stderr) =
+        plan_with_cellfile_env("env PI_PROVIDER\n", &[("PI_PROVIDER", "anthropic")], &[]);
     assert!(success, "stderr: {stderr}");
     assert!(
         stderr.contains("--setenv PI_PROVIDER anthropic"),
@@ -120,11 +117,7 @@ fn a_plan_without_secrets_shows_every_value_and_no_footer() {
 /// under `--dry-run`, before the plan is displayed or any state is touched.
 #[test]
 fn a_missing_passthrough_is_a_hard_error() {
-    let (success, stderr) = plan_with_cellfile_env(
-        "env PI_PROVIDER\n",
-        &[],
-        &["PI_PROVIDER"],
-    );
+    let (success, stderr) = plan_with_cellfile_env("env PI_PROVIDER\n", &[], &["PI_PROVIDER"]);
     assert!(
         !success,
         "a missing passthrough must fail the run: {stderr}"
@@ -139,11 +132,8 @@ fn a_missing_passthrough_is_a_hard_error() {
 /// the variable and its `secret` node, and fails under `--dry-run` too.
 #[test]
 fn a_missing_secret_is_a_hard_error() {
-    let (success, stderr) = plan_with_cellfile_env(
-        "secret ANTHROPIC_API_KEY\n",
-        &[],
-        &["ANTHROPIC_API_KEY"],
-    );
+    let (success, stderr) =
+        plan_with_cellfile_env("secret ANTHROPIC_API_KEY\n", &[], &["ANTHROPIC_API_KEY"]);
     assert!(!success, "a missing secret must fail the run: {stderr}");
     assert!(
         stderr.contains("secret `ANTHROPIC_API_KEY`") && stderr.contains("not set in hotcell"),

@@ -59,9 +59,7 @@ fn skip_if_no_python3() -> bool {
 /// given temp dir. `net_allow` is the body of the `net` block — an
 /// `allow "host" port=N` line — or empty for an offline cell.
 fn write_cellfile(dir: &TempDir, net_allow: &str) {
-    let mut content = String::from(
-        "provision \"shell\" script=\"./provision.sh\"\n",
-    );
+    let mut content = String::from("provision \"shell\" script=\"./provision.sh\"\n");
     if !net_allow.is_empty() {
         content.push_str(&format!("net {{\n    {net_allow}\n}}\n"));
     }
