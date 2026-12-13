@@ -19,7 +19,7 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use shlex::try_quote;
 
 use crate::cellfile::{Cellfile, EnvSource, EnvVar, Provisioner};
@@ -60,10 +60,11 @@ pub struct ExecutionPlan {
     /// The in-sandbox working directory for the agent step.
     pub workdir: String,
 
-    /// The provisioning bwrap step. `None` when provisioning will not run —
-    /// the provisioner is host-side (`none`), or the cell is already
+    /// The provisioning bwrap steps, in order: the `shell` kind's script, or
+    /// the `oci` kind's fetch and unpack. Empty when provisioning will not run
+    /// — the provisioner is host-side (`none`), or the cell is already
     /// provisioned with current inputs ([`ExecutionPlan::provisioning_skipped`]).
-    pub provisioning: Option<PlanStep>,
+    pub provisioning: Vec<PlanStep>,
     /// True when provisioning was omitted only because the cell is already
     /// provisioned with current inputs (as opposed to the `none` provisioner,
     /// which never has a bwrap step).
@@ -93,16 +94,19 @@ impl ExecutionPlan {
     /// into a shell.
     pub fn render(&self) -> String {
         let mut blocks: Vec<String> = Vec::new();
-        match &self.provisioning {
-            Some(step) => blocks.push(format!(
+        for step in &self.provisioning {
+            blocks.push(format!(
                 "=== {} bwrap ===\n{}",
                 step.label,
                 render_step(&step.arguments, &self.secret_keys)
-            )),
-            None if self.provisioning_skipped => blocks.push(
-                "provisioning: skipped (cell already provisioned with current inputs)".to_string(),
-            ),
-            None => blocks.push("provisioning: none (no bwrap during provisioning)".to_string()),
+            ));
+        }
+        if self.provisioning.is_empty() {
+            blocks.push(if self.provisioning_skipped {
+                "provisioning: skipped (cell already provisioned with current inputs)".to_string()
+            } else {
+                "provisioning: none (no bwrap during provisioning)".to_string()
+            });
         }
         blocks.push(format!(
             "=== {} bwrap ===\n{}",
@@ -269,7 +273,7 @@ pub fn build_execution_plan(
     let declaration = &cellfile.declaration;
 
     // Fail fast on config errors, before anything is displayed or prompted.
-    crate::provisioning::validate_provisioner(
+    let oci_host = crate::provisioning::validate_provisioner(
         &declaration.provisioner,
         !declaration.network.allowed_endpoints.is_empty(),
     )?;
@@ -300,9 +304,9 @@ pub fn build_execution_plan(
         .map(|var| var.key.clone())
         .collect();
 
-    // Only the `shell` provisioner has a bwrap step: it runs inside the
-    // sandbox. The `none` provisioner works host-side (a plain mkdir) and
-    // never gets one. When the cell is already provisioned with current
+    // The `shell` provisioner has one bwrap step, its script; the `oci`
+    // provisioner has two, fetch and unpack. The `none` provisioner works
+    // host-side (a plain mkdir) and gets none. When the cell is already provisioned with current
     // inputs, provisioning is skipped entirely and the step is omitted so
     // the displayed plan matches the executed run.
     //
@@ -315,22 +319,58 @@ pub fn build_execution_plan(
     // resolve against the Cellfile's OWN directory, not the state root —
     // `--cell` may have relocated the latter.
     let cell_fs = isolation::absolutize(&state::fs_dir(&cellfile.directory, name));
-    let provisioning = if let (true, Provisioner::Shell { script, host_paths }) =
-        (provisioning_will_run, &declaration.provisioner)
-    {
-        let script_rel =
-            crate::provisioning::resolve_provision_script(&cellfile.file_directory, script)?;
-        let control_env = crate::provisioning::provision_control_env(declaration, workdir);
-        let arguments = isolation::build_provisioning_command(
-            &cell_fs,
-            &cellfile.file_directory,
-            host_paths,
-            &control_env,
-            &script_rel,
-        );
-        Some(PlanStep::new("provisioning", arguments))
-    } else {
-        None
+    let provisioning = match (provisioning_will_run, &declaration.provisioner) {
+        (true, Provisioner::Shell { script, host_paths }) => {
+            let script_rel =
+                crate::provisioning::resolve_provision_script(&cellfile.file_directory, script)?;
+            let control_env = crate::provisioning::provision_control_env(declaration, workdir);
+            let arguments = isolation::build_provisioning_command(
+                &cell_fs,
+                &cellfile.file_directory,
+                host_paths,
+                &control_env,
+                &script_rel,
+            );
+            vec![PlanStep::new("provisioning", arguments)]
+        }
+        (true, Provisioner::Oci { image }) => {
+            // umoci adds to what's there, and that may include the agent's
+            // files, so an image is only unpacked into an empty rootfs.
+            if std::fs::read_dir(&cell_fs).is_ok_and(|mut entries| entries.next().is_some()) {
+                bail!(
+                    "cell {name:?} already has files from an earlier provisioning, and an oci \
+                     cell is only unpacked into an empty rootfs; run \
+                     `hotcell destroy --name {name}` to start over (or remove {} if destroy \
+                     refuses)",
+                    cell_fs.display()
+                );
+            }
+            let host = oci_host.expect("validate_provisioner returns host details for oci");
+            let store = isolation::absolutize(&state::image_dir(&cellfile.directory, name));
+            vec![
+                PlanStep::new(
+                    "fetch",
+                    isolation::build_fetch_command(
+                        &store,
+                        image,
+                        &host.skopeo,
+                        &host.skopeo_paths,
+                        &host.policy,
+                        host.authfile.as_deref(),
+                    ),
+                ),
+                PlanStep::new(
+                    "unpack",
+                    isolation::build_unpack_command(
+                        &store,
+                        &cell_fs,
+                        &host.umoci,
+                        &host.umoci_paths,
+                    ),
+                ),
+            ]
+        }
+        _ => Vec::new(),
     };
 
     // Bridge with the real cell-scoped paths. Creating the directory and the
@@ -361,7 +401,7 @@ pub fn build_execution_plan(
         cell_fs,
         workdir: workdir.to_string(),
         provisioning_skipped: !provisioning_will_run
-            && matches!(declaration.provisioner, Provisioner::Shell { .. }),
+            && !matches!(declaration.provisioner, Provisioner::None),
         provisioning,
         agent,
         bridge,
@@ -487,7 +527,7 @@ mod tests {
         ExecutionPlan {
             cell_fs,
             workdir: DEFAULT_WORKDIR.to_string(),
-            provisioning: None,
+            provisioning: Vec::new(),
             provisioning_skipped: false,
             agent,
             bridge: None,

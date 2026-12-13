@@ -46,6 +46,12 @@ pub fn fs_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join(FS_DIR)
 }
 
+/// Scratch store an `oci` cell's image is fetched into before it's unpacked
+/// into [`fs_dir`]: `{state_dir}/image`, outside the rootfs.
+pub fn image_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
+    cell_state_dir(cellfile_directory, name).join("image")
+}
+
 /// Path for a session's log file, derived from the cell's state directory.
 pub fn log_file_path(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join("session.log")

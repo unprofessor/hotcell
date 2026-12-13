@@ -50,6 +50,9 @@ pub struct ProvisionContext {
     pub cellfile_directory: PathBuf,
     /// The in-sandbox working directory path (e.g. `/work`).
     pub workdir: String,
+    /// Where an `oci` cell's image is fetched to before it's unpacked
+    /// ([`state::image_dir`]).
+    pub image_store: PathBuf,
 }
 
 /// A pluggable provisioner. Implementations bring a cell's environment into
@@ -61,17 +64,17 @@ pub struct ProvisionContext {
 /// filesystem. (See the open question on whether provisioners may mutate the
 /// declaration; v1 assumes not.)
 ///
-/// `provisioning_step` is the plan's prebuilt bwrap step. A provisioner that
-/// runs inside a sandbox (the `shell` kind) executes that step as-is rather
-/// than assembling its own command, so the displayed plan and the executed
-/// command are the same value. Host-side provisioners (the `none` kind)
-/// receive `None` and do their work directly.
+/// `provisioning_steps` are the plan's prebuilt bwrap steps. A provisioner
+/// that runs sandboxed (the `shell` kind's script, the `oci` kind's fetch and
+/// unpack) executes those steps as-is rather than assembling its own
+/// commands, so the displayed plan and the executed commands are the same
+/// value. The host-side `none` kind gets no steps and does its work directly.
 pub trait Provisioner {
     fn provision(
         &self,
         ctx: &ProvisionContext,
         declaration: &CellDeclaration,
-        provisioning_step: Option<&PlanStep>,
+        provisioning_steps: &[PlanStep],
     ) -> ProvisionOutcome;
 }
 
@@ -90,9 +93,7 @@ pub fn select_provisioner(spec: &ProvisionerSpec) -> anyhow::Result<Box<dyn Prov
         ProvisionerSpec::Shell { script, .. } => Ok(Box::new(ScriptProvisioner {
             script: PathBuf::from(script),
         })),
-        ProvisionerSpec::Oci { .. } => {
-            anyhow::bail!("the oci provisioner is not implemented yet")
-        }
+        ProvisionerSpec::Oci { .. } => Ok(Box::new(OciProvisioner)),
     }
 }
 
@@ -122,16 +123,37 @@ pub fn provision_digest(
 /// the plan builder so a config error fails before anything is displayed,
 /// prompted, or run. (Kinds and their settings are checked when the Cellfile
 /// is parsed.)
-pub fn validate_provisioner(spec: &ProvisionerSpec, networked: bool) -> anyhow::Result<()> {
+/// For an `oci` cell, returns the host tools and files the plan's fetch and
+/// unpack steps use.
+pub fn validate_provisioner(
+    spec: &ProvisionerSpec,
+    networked: bool,
+) -> anyhow::Result<Option<OciHost>> {
     match spec {
         ProvisionerSpec::Oci { image } => validate_oci(
             image,
             &|key| std::env::var_os(key),
             Path::new(SYSTEM_TRUST_POLICY),
             networked && !cfg!(target_feature = "crt-static"),
-        ),
-        ProvisionerSpec::None | ProvisionerSpec::Shell { .. } => Ok(()),
+        )
+        .map(Some),
+        ProvisionerSpec::None | ProvisionerSpec::Shell { .. } => Ok(None),
     }
+}
+
+/// What an `oci` cell's fetch and unpack steps use from the host.
+#[derive(Debug)]
+pub struct OciHost {
+    /// skopeo's canonical path, and the other files its sandbox mounts
+    /// ([`isolation::fetch_host_paths`]).
+    pub skopeo: PathBuf,
+    pub skopeo_paths: Vec<PathBuf>,
+    /// umoci's canonical path, and its [`isolation::tool_closure`].
+    pub umoci: PathBuf,
+    pub umoci_paths: Vec<PathBuf>,
+    /// The trust policy, and the registry login file if there is one.
+    pub policy: PathBuf,
+    pub authfile: Option<PathBuf>,
 }
 
 /// Host tools the `oci` provisioner runs: `skopeo` fetches, `umoci` unpacks.
@@ -149,7 +171,7 @@ fn validate_oci(
     env: &dyn Fn(&str) -> Option<OsString>,
     system_policy: &Path,
     dynamic_forwarder: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OciHost> {
     if !is_digest_pinned(image) {
         anyhow::bail!(
             "oci image `{image}` must be pinned to a digest, e.g. `{image}@sha256:<64 hex digits>`"
@@ -169,10 +191,16 @@ fn validate_oci(
             missing.join(" "),
         );
     }
-    let skopeo = find_on_path("skopeo", env("PATH").as_deref()).expect("checked above");
-    isolation::tool_closure(&skopeo)?;
-    trust_policy(env, system_policy)?;
-    registry_authfile(env)?;
+    let tool = |name| {
+        let found = find_on_path(name, env("PATH").as_deref()).expect("checked above");
+        std::fs::canonicalize(&found)
+            .map_err(|e| anyhow::anyhow!("resolve {}: {e}", found.display()))
+    };
+    let (skopeo, umoci) = (tool("skopeo")?, tool("umoci")?);
+    let skopeo_paths = isolation::fetch_host_paths(&skopeo)?;
+    let umoci_paths = isolation::tool_closure(&umoci)?;
+    let policy = trust_policy(env, system_policy)?;
+    let authfile = registry_authfile(env)?;
     if dynamic_forwarder {
         anyhow::bail!(
             "an oci cell with network access needs a statically linked hotcell, because \
@@ -180,8 +208,14 @@ fn validate_oci(
              `cargo install --target x86_64-unknown-linux-musl ...`"
         );
     }
-    // shortcut: fetch/unpack are not built yet; this keeps a valid oci cell from reaching the plan.
-    anyhow::bail!("the oci provisioner is not implemented yet")
+    Ok(OciHost {
+        skopeo,
+        skopeo_paths,
+        umoci,
+        umoci_paths,
+        policy,
+        authfile,
+    })
 }
 
 /// Where skopeo looks for the system-wide trust policy.
@@ -364,9 +398,10 @@ pub fn provision(
         // under the (possibly `--cell`-overridden) state root.
         cellfile_directory: cell.file_directory.clone(),
         workdir,
+        image_store: state::image_dir(&cell.cellfile_directory, &cell.name),
     };
 
-    let outcome = provisioner.provision(&ctx, declaration, plan.provisioning.as_ref());
+    let outcome = provisioner.provision(&ctx, declaration, &plan.provisioning);
     // Remove the host-path staging skeleton from the rootfs regardless of
     // outcome — bwrap leaves intermediate bind-target dirs behind, and we
     // don't want them (or the host username they'd embed) visible to the
@@ -387,7 +422,7 @@ impl Provisioner for NoneProvisioner {
         &self,
         ctx: &ProvisionContext,
         declaration: &CellDeclaration,
-        _provisioning_step: Option<&PlanStep>,
+        _provisioning_steps: &[PlanStep],
     ) -> ProvisionOutcome {
         let workdir_path = workdir_host_path(&ctx.cell_root, &ctx.workdir);
         if let Err(e) = std::fs::create_dir_all(&workdir_path) {
@@ -425,9 +460,9 @@ impl Provisioner for ScriptProvisioner {
         &self,
         ctx: &ProvisionContext,
         declaration: &CellDeclaration,
-        provisioning_step: Option<&PlanStep>,
+        provisioning_steps: &[PlanStep],
     ) -> ProvisionOutcome {
-        let Some(step) = provisioning_step else {
+        let [step] = provisioning_steps else {
             return ProvisionOutcome::Failed(
                 "shell provisioner: no provisioning step in the execution plan".to_string(),
             );
@@ -453,6 +488,53 @@ impl Provisioner for ScriptProvisioner {
         }
 
         ProvisionOutcome::Succeeded(declaration.clone())
+    }
+}
+
+/// The OCI image provisioner (`kind = "oci"`). It runs the plan's two steps:
+/// `fetch` pulls the image into the cell's image store, then `unpack`
+/// extracts it into the rootfs, which the plan builder has already checked is
+/// empty. The store is a scratch area: emptied before the fetch and removed
+/// once the unpack is done, whatever the outcome.
+pub struct OciProvisioner;
+
+impl Provisioner for OciProvisioner {
+    fn provision(
+        &self,
+        ctx: &ProvisionContext,
+        declaration: &CellDeclaration,
+        provisioning_steps: &[PlanStep],
+    ) -> ProvisionOutcome {
+        let [fetch, unpack] = provisioning_steps else {
+            return ProvisionOutcome::Failed(
+                "oci provisioner: the execution plan has no fetch and unpack steps".to_string(),
+            );
+        };
+        let store = &ctx.image_store;
+        let _ = std::fs::remove_dir_all(store);
+        if let Err(e) = std::fs::create_dir_all(store) {
+            return ProvisionOutcome::Failed(format!(
+                "create image store {}: {e}",
+                store.display()
+            ));
+        }
+        let outcome = [fetch, unpack]
+            .into_iter()
+            .find_map(|step| match step.command().status() {
+                Ok(status) if status.success() => None,
+                Ok(status) => Some(format!(
+                    "image {} exited with code {}",
+                    step.label,
+                    status.code().unwrap_or(-1)
+                )),
+                Err(e) => Some(format!("failed to run image {}: {e}", step.label)),
+            })
+            .map_or_else(
+                || ProvisionOutcome::Succeeded(declaration.clone()),
+                ProvisionOutcome::Failed,
+            );
+        let _ = std::fs::remove_dir_all(store);
+        outcome
     }
 }
 
@@ -526,21 +608,22 @@ mod oci_tests {
         let home = tempfile::tempdir().unwrap();
         let env = env_of(&[("PATH", Path::new(&path)), ("HOME", home.path())]);
         let image = format!("node@sha256:{DIGEST}");
-        let validate = |dynamic| {
-            validate_oci(&image, &env, Path::new(NO_SYSTEM_POLICY), dynamic)
-                .unwrap_err()
-                .to_string()
-        };
+        let validate = |dynamic| validate_oci(&image, &env, Path::new(NO_SYSTEM_POLICY), dynamic);
 
-        let err = validate(false);
+        let err = validate(false).err().unwrap().to_string();
         assert!(err.contains("needs an image trust policy"), "{err}");
 
-        write(&home.path().join(".config/containers/policy.json"), "{}");
+        let policy = home.path().join(".config/containers/policy.json");
+        write(&policy, "{}");
+        let host = validate(false).unwrap();
         assert_eq!(
-            validate(false),
-            "the oci provisioner is not implemented yet"
+            host.skopeo,
+            bin.path().join("skopeo").canonicalize().unwrap()
         );
-        let err = validate(true);
+        assert_eq!(host.umoci, bin.path().join("umoci").canonicalize().unwrap());
+        assert_eq!(host.policy, policy);
+        assert_eq!(host.authfile, None);
+        let err = validate(true).err().unwrap().to_string();
         assert!(err.contains("needs a statically linked hotcell"), "{err}");
     }
 

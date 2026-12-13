@@ -429,13 +429,6 @@ pub fn build_agent_command(
 /// Lists the extra host files to mount in the fetch sandbox: skopeo's
 /// [`tool_closure`], plus the real `/etc/resolv.conf` when it's a link to a
 /// file outside the base system (systemd-resolved puts it in `/run`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called once the oci provisioner is wired into the plan"
-    )
-)]
 pub fn fetch_host_paths(skopeo: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = tool_closure(skopeo)?;
     if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
@@ -496,13 +489,6 @@ fn in_base_system(path: &Path) -> bool {
 }
 
 /// The tag an image is stored under in a cell's OCI layout.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called once the oci provisioner is wired into the plan"
-    )
-)]
 pub const IMAGE_TAG: &str = "hotcell";
 
 /// Build the **image fetch** command (`ImageFetchIsolated`): `skopeo copy`
@@ -519,13 +505,6 @@ pub const IMAGE_TAG: &str = "hotcell";
 /// each is mounted read-only at its own path.
 // shortcut: proxy variables and ~/.config/containers/registries.conf don't
 // reach skopeo; pass them through if a registry is only reachable that way.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called once the oci provisioner is wired into the plan"
-    )
-)]
 pub fn build_fetch_command(
     store: &Path,
     image: &str,
@@ -609,13 +588,6 @@ pub fn build_fetch_command(
 /// umoci adds the image's files to whatever `rootfs` already holds, so the
 /// caller must empty it first. `umoci` is the tool's canonical host path, and
 /// `host_paths` its [`tool_closure`], each mounted read-only at its own path.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called once the oci provisioner is wired into the plan"
-    )
-)]
 pub fn build_unpack_command(
     store: &Path,
     rootfs: &Path,
