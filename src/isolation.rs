@@ -600,6 +600,79 @@ pub fn build_fetch_command(
     arguments
 }
 
+/// Build the **image unpack** command (`ImageUnpackConfined`): `umoci raw
+/// unpack --rootless` extracts the image stored at `store` into `rootfs`.
+/// The sandbox has no network and mounts the host base system and the store
+/// read-only; `rootfs` is its only writable path, so nothing in the image can
+/// write anywhere else. The environment is cleared.
+///
+/// umoci adds the image's files to whatever `rootfs` already holds, so the
+/// caller must empty it first. `umoci` is the tool's canonical host path, and
+/// `host_paths` its [`tool_closure`], each mounted read-only at its own path.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called once the oci provisioner is wired into the plan"
+    )
+)]
+pub fn build_unpack_command(
+    store: &Path,
+    rootfs: &Path,
+    umoci: &Path,
+    host_paths: &[PathBuf],
+) -> Vec<Argument> {
+    let path = |p: &Path| {
+        absolutize(p)
+            .to_str()
+            .expect("unpack paths must be valid UTF-8")
+            .to_string()
+    };
+
+    let mut arguments: Vec<Argument> = Vec::new();
+    for (src, dst) in BASE_RO_BINDS {
+        arguments.push(Argument::new(
+            "--ro-bind",
+            [src.to_string(), dst.to_string()],
+        ));
+    }
+    for host_path in host_paths {
+        let host_path = path(host_path);
+        arguments.push(Argument::new("--ro-bind", [host_path.clone(), host_path]));
+    }
+    arguments.push(Argument::new("--tmpfs", ["/tmp".to_string()]));
+    arguments.push(Argument::new("--proc", ["/proc".to_string()]));
+    arguments.push(Argument::new("--dev", ["/dev".to_string()]));
+    arguments.push(Argument::new(
+        "--ro-bind",
+        [path(store), "/image".to_string()],
+    ));
+    arguments.push(Argument::new(
+        "--bind",
+        [path(rootfs), "/rootfs".to_string()],
+    ));
+    arguments.push(Argument::new("--unshare-all", []));
+    arguments.push(Argument::new("--die-with-parent", []));
+    arguments.push(Argument::new("--clearenv", []));
+    arguments.push(Argument::new(
+        "--setenv",
+        ["PATH".to_string(), "/usr/bin:/bin".to_string()],
+    ));
+    arguments.push(Argument::new(
+        "--",
+        [
+            path(umoci),
+            "raw".to_string(),
+            "unpack".to_string(),
+            "--rootless".to_string(),
+            "--image".to_string(),
+            format!("/image:{IMAGE_TAG}"),
+            "/rootfs".to_string(),
+        ],
+    ));
+    arguments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,21 +814,64 @@ mod tests {
         assert!(err.contains("not an executable binary"), "{err}");
     }
 
-    /// Pulls a real image, so it needs the network and skopeo on PATH (or its
-    /// binary in `SKOPEO`): `cargo test -- --ignored fetch`.
     #[test]
-    #[ignore]
-    fn fetch_pulls_a_pinned_image_into_the_store() {
-        let skopeo = std::env::var_os("SKOPEO")
+    fn the_unpack_sandbox_writes_only_the_rootfs_and_has_no_network() {
+        let arguments = build_unpack_command(
+            Path::new("/store"),
+            Path::new("/cell/fs"),
+            Path::new("/usr/bin/umoci"),
+            &[],
+        );
+        let binds: Vec<(&str, &str, &str)> = arguments
+            .iter()
+            .filter(|a| a.flag.ends_with("bind"))
+            .map(|a| (a.flag.as_str(), a.values[0].as_str(), a.values[1].as_str()))
+            .filter(|(_, src, _)| !BASE_RO_BINDS.iter().any(|(b, _)| b == src))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                ("--ro-bind", "/store", "/image"),
+                ("--bind", "/cell/fs", "/rootfs"),
+            ]
+        );
+        assert!(arguments.iter().any(|a| a.flag == "--unshare-all"));
+        assert!(!arguments.iter().any(|a| a.flag == "--share-net"));
+        assert_eq!(
+            arguments.last().unwrap().values,
+            [
+                "/usr/bin/umoci",
+                "raw",
+                "unpack",
+                "--rootless",
+                "--image",
+                "/image:hotcell",
+                "/rootfs",
+            ]
+        );
+    }
+
+    /// The canonical path of `tool`, from the variable `var` or else `PATH`.
+    fn host_tool(var: &str, tool: &str) -> PathBuf {
+        std::env::var_os(var)
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                    .map(|dir| dir.join("skopeo"))
+                    .map(|dir| dir.join(tool))
                     .find(|p| p.is_file())
             })
-            .expect("skopeo on PATH")
+            .unwrap_or_else(|| panic!("{tool} on PATH"))
             .canonicalize()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Pulls a real image and unpacks it, so it needs the network and skopeo
+    /// and umoci on PATH (or their binaries in `SKOPEO` and `UMOCI`):
+    /// `cargo test -- --ignored fetch`.
+    #[test]
+    #[ignore]
+    fn fetch_and_unpack_a_pinned_image() {
+        let skopeo = host_tool("SKOPEO", "skopeo");
         let host_paths = fetch_host_paths(&skopeo).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
@@ -783,5 +899,19 @@ mod tests {
         assert!(status.success());
         let index = std::fs::read_to_string(store.join("index.json")).unwrap();
         assert!(index.contains(&format!("\"{IMAGE_TAG}\"")), "{index}");
+
+        let umoci = host_tool("UMOCI", "umoci");
+        let rootfs = dir.path().join("fs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let status = collapse(&build_unpack_command(
+            &store,
+            &rootfs,
+            &umoci,
+            &tool_closure(&umoci).unwrap(),
+        ))
+        .status()
+        .unwrap();
+        assert!(status.success());
+        assert!(rootfs.join("bin/busybox").is_file());
     }
 }
