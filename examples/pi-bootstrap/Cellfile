@@ -18,8 +18,6 @@
 //   export GOOGLE_API_KEY=...   # or ANTHROPIC_API_KEY / OPENAI_API_KEY
 //   hotcell run -- pi
 
-workdir "/work"
-
 // Host paths the provisioner may read (read-only) to bootstrap from. The agent
 // never sees these. We grant access to the nvm node tree so the provisioner
 // can copy node + npm into the cell, plus the developer's Pi config/skills to

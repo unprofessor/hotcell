@@ -50,8 +50,7 @@ cargo install --git https://github.com/unprofessor/hotcell --target x86_64-unkno
 Create a `Cellfile` in any directory:
 
 ```kdl
-// Cellfile — a no-op cell with a working directory at /work
-workdir "/work"
+// Cellfile — a no-op cell; the agent starts in /work
 ```
 
 Then run a program inside it:
@@ -67,14 +66,12 @@ Subsequent runs reuse the provisioned state.
 
 A Cellfile is a [KDL v2](https://kdl.dev) document named `Cellfile` in the
 project directory. Comments start with `//`. A completely empty Cellfile is
-valid — it gives you a no-op provisioner, offline, with the default working
-directory (`/work`).
+valid — it gives you a no-op provisioner, offline. The agent always starts
+in `/work`, where its work is kept.
 
 A worked example (a shell-provisioned cell that reaches one host):
 
 ```kdl
-workdir "/work"                          // working directory inside the cell
-
 provision "shell" script="./provision.sh" {
     host-path "~/.nvm/versions/node"     // repeatable: a host path the
     host-path "~/.gitconfig"             // provisioner may read, read-only
@@ -94,7 +91,6 @@ The nodes:
 
 | Node | Description |
 | ---- | ----------- |
-| `workdir "DIR"` | Working directory inside the cell. Defaults to `/work`. |
 | `provision "none"` | The no-op provisioner. This is the default when no `provision` node is present. |
 | `provision "shell" script="PATH"` | Runs `PATH` (relative to the Cellfile directory) inside the sandbox to populate the cell. |
 | `host-path "PATH"` | Inside a `provision` block: a host path the provisioner may read, read-only, to bootstrap from. Repeatable. The agent itself never sees these. |

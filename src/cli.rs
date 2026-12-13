@@ -234,12 +234,17 @@ fn run_cell(
     // Mirrors RelayOnly / CleanEnvironment / ProvisionedEnvironment.
     let provisioned = cell.provisioned_as.as_ref().expect("just provisioned");
 
-    // Safety net: ensure the plan's workdir exists on the host side of the
-    // cell rootfs even if a provisioner forgot to create it.
-    let workdir_host = crate::provisioning::workdir_host_path(&plan.cell_fs, &plan.workdir);
-    std::fs::create_dir_all(&workdir_host)?;
+    // Safety net: ensure the workdir exists even if a provisioner forgot to
+    // create it. An oci cell's work volume is mounted there, so its folder
+    // is the workdir.
     for (host, _) in &plan.volumes {
         std::fs::create_dir_all(host)?;
+    }
+    if !plan.volumes.iter().any(|(_, target)| *target == plan.workdir) {
+        std::fs::create_dir_all(crate::provisioning::workdir_host_path(
+            &plan.cell_fs,
+            &plan.workdir,
+        ))?;
     }
 
     // Network firewall (HTTP allowlist proxy) with a loopback-only bridge.

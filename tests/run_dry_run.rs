@@ -169,7 +169,7 @@ fn dry_run_omits_provisioning_step_when_cell_current() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("Cellfile"),
-        "provision \"shell\" script=\"./p.sh\"\nworkdir \"/work\"\n",
+        "provision \"shell\" script=\"./p.sh\"\n",
     )
     .expect("write Cellfile");
     fs::write(dir.path().join("p.sh"), "#!/bin/sh\nexit 0\n").expect("write p.sh");

@@ -31,8 +31,7 @@ fn provisioner_can_read_declared_host_path() {
         format!(
             "provision \"shell\" script=\"./provision.sh\" {{\n\
              host-path \"{host}\"\n\
-             }}\n\
-             workdir \"/work\"\n",
+             }}\n",
             host = host_tools.path().display()
         ),
     )
@@ -92,8 +91,7 @@ fn agent_cannot_see_provisioner_host_paths() {
         format!(
             "provision \"shell\" script=\"./provision.sh\" {{\n\
              host-path \"{host}\"\n\
-             }}\n\
-             workdir \"/work\"\n",
+             }}\n",
             host = host_tools.path().display()
         ),
     )
@@ -142,7 +140,7 @@ fn agent_has_clean_environment() {
     // Use the none provisioner (no script needed).
     fs::write(
         dir.path().join("Cellfile"),
-        "workdir \"/work\"\nenv HOTCELL_TEST_VAR=\"provisioned\"\n",
+        "env HOTCELL_TEST_VAR=\"provisioned\"\n",
     )
     .expect("write Cellfile");
 
@@ -191,8 +189,7 @@ fn host_home_does_not_leak_into_cell() {
             "provision \"shell\" script=\"./provision.sh\" {{\n\
              host-path \"{home}/.pi\"\n\
              host-path \"{home}/.gitconfig\"\n\
-             }}\n\
-             workdir \"/work\"\n",
+             }}\n",
             home = host_home.path().display()
         ),
     )

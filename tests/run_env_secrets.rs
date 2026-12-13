@@ -22,7 +22,7 @@ fn a_resolved_secret_value_is_absent_from_the_state_file() {
     let dir = TempDir::new().expect("create temp dir");
     fs::write(
         dir.path().join("Cellfile"),
-        "workdir \"/work\"\nsecret HOTCELL_TEST_SECRET\n",
+        "secret HOTCELL_TEST_SECRET\n",
     )
     .expect("write Cellfile");
 
@@ -61,7 +61,7 @@ fn changing_a_secret_value_does_not_reprovision() {
     let dir = TempDir::new().expect("create temp dir");
     fs::write(
         dir.path().join("Cellfile"),
-        "provision \"shell\" script=\"./provision.sh\"\nworkdir \"/work\"\n\
+        "provision \"shell\" script=\"./provision.sh\"\n\
          secret HOTCELL_TEST_SECRET\n",
     )
     .expect("write Cellfile");

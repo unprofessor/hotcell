@@ -52,7 +52,7 @@ pub fn image_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join("image")
 }
 
-/// An image-rooted cell's work volume, mounted at its workdir:
+/// An image-rooted cell's work volume, mounted at `/work`:
 /// `{state_dir}/work`, outside the rootfs so re-provisioning keeps it.
 pub fn work_volume_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join("work")

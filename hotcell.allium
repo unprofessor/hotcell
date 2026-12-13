@@ -107,8 +107,11 @@ value RepoSlot {
     -- The name carries no meaning to hotcell — it is an out-of-band agreement
     -- between the Cellfile's author and its operator. Its form is
     -- constrained: see the SlotNamesAreUsable guarantee.
+    --
+    -- Inside the cell the repository is always at {work_root}/{name}; a
+    -- Cellfile can't put it anywhere else, so every repository the agent
+    -- works on is part of its work area (see AgentWorkOutlivesTheImage).
     name: String
-    mount: String?       -- path inside the cell; defaults to {workdir}/{name}
 }
 
 value RepoBinding {
@@ -125,7 +128,6 @@ value CellDeclaration {
     environment: Set<EnvVar>
     repos: Set<RepoSlot>
     network: NetworkPolicy
-    workdir: String
     provisioner: Provisioner
 
     -- The subset of the declaration that determines the provisioned
@@ -143,7 +145,6 @@ value CellDeclaration {
         packages: packages,
         files: files,
         network: network,
-        workdir: workdir,
         provisioner: provisioner
     }
 }
@@ -171,7 +172,7 @@ enum EnvSource {
 ------------------------------------------------------------
 
 variant NoneProvisioner : Provisioner {
-    -- The no-op provisioner: leaves the cell empty but for its workdir.
+    -- The no-op provisioner: leaves the cell empty but for its work root.
 }
 
 variant ShellProvisioner : Provisioner {
@@ -263,7 +264,7 @@ entity Cell {
     -- changes that cannot affect the rootfs do not force a rebuild: editing an
     -- environment variable, or adding, removing or renaming a repo slot,
     -- leaves a provisioned cell fresh. Changes to packages, seeded files,
-    -- network policy, workdir or the provisioner do make it stale.
+    -- network policy or the provisioner do make it stale.
     --
     -- Independently of that, a declaration records only an EnvVar's key and
     -- source and never a resolved passthrough or secret value, so rotating a
@@ -348,7 +349,9 @@ entity Session {
 ------------------------------------------------------------
 
 config {
-    workdir: String = "/work"
+    -- Where the agent's repositories live inside the cell, one folder per
+    -- repo slot, and where the agent starts. Fixed: a Cellfile can't move it.
+    work_root: String = "/work"
     default_cell_name: String = "default"
     state_dir: String = ".cell"
 
@@ -552,7 +555,7 @@ surface Cleanroom {
     context cell: Cell where status = provisioned
 
     exposes:
-        cell.provisioned_as.workdir
+        config.work_root
         cell.provisioned_as.environment
         cell.provisioned_as.network.allowed_endpoints
 
@@ -687,16 +690,21 @@ surface DeveloperCLI {
         -- volumes outlive a re-provision: see AgentWorkOutlivesTheImage.
 
     @guarantee AgentWorkOutlivesTheImage
-        -- In a cell provisioned from an OCI image, the working directory and
-        -- the agent's home (its declared HOME, else /home/agent) are volumes:
-        -- cell state kept apart from the image's filesystem and mounted over
-        -- it at those paths, writable by the agent. They persist across
-        -- sessions and across re-provisioning, so a new image never costs the
-        -- agent its work; only destroying the cell removes them. A volume
-        -- follows its role, not its path: if the declared workdir or HOME
-        -- changes, the same volume appears at the new path. Volumes start
-        -- empty, and while mounted they hide whatever the image itself has at
-        -- those paths.
+        -- In a cell provisioned from an OCI image, the work root (and with it
+        -- every repository) and the agent's home (its declared HOME, else
+        -- /home/agent) are volumes: cell state kept apart from the image's
+        -- filesystem and mounted over it at those paths, writable by the
+        -- agent. They persist across sessions and across re-provisioning, so
+        -- a new image never costs the agent its work; only destroying the
+        -- cell removes them. The home volume follows its role, not its path:
+        -- if the declared HOME changes, the same volume appears at the new
+        -- path. Volumes start empty, and while mounted they hide whatever the
+        -- image itself has at those paths; when an image does have files
+        -- there, provisioning warns the developer which paths are hidden.
+
+    @guarantee AgentStartsInTheWorkRoot
+        -- The agent always starts in the work root. A Cellfile can't choose
+        -- another starting folder; the agent moves into a repository itself.
 
     @guarantee ImageCellValidatedEarly
         -- An oci provisioner whose image reference is not pinned to a content

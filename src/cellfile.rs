@@ -10,8 +10,6 @@
 //! a syntax error where a comment used to be. The recognised nodes are:
 //!
 //! ```kdl
-//! workdir "/work"                   // in-sandbox working directory
-//!
 //! provision "shell" script="./provision.sh" {
 //!     host-path "~/.nvm/versions/node"   // repeatable: a host path the
 //!     host-path "~/.gitconfig"           // provisioner may read read-only
@@ -136,7 +134,6 @@ pub struct CellDeclaration {
     pub files: Vec<FileMapping>,
     pub environment: Vec<EnvVar>,
     pub network: NetworkPolicy,
-    pub workdir: String,
     #[serde(default)]
     pub provisioner: Provisioner,
 }
@@ -196,8 +193,7 @@ impl Cellfile {
 /// Every recognised node is handled explicitly and anything else is an
 /// error, so the parser fails closed. An empty document is valid and yields
 /// the defaults: the no-op provisioner, no declared env, and an empty
-/// allowlist (offline). The effective workdir default (`/work`) is applied
-/// by the plan builder, which owns the run's defaults.
+/// allowlist (offline).
 fn parse(text: &str, path: &Path) -> anyhow::Result<CellDeclaration> {
     let document: KdlDocument = text
         .parse()
@@ -213,10 +209,15 @@ fn parse(text: &str, path: &Path) -> anyhow::Result<CellDeclaration> {
         reject_annotations(node, text, path)?;
         match node.name().value() {
             "workdir" => {
-                seen.workdir.check(node, "workdir", text, path)?;
-                reject_children(node, text, path)?;
-                reject_properties(node, text, path)?;
-                decl.workdir = only_string_argument(node, "workdir", text, path)?;
+                return Err(error_at(
+                    path,
+                    text,
+                    node,
+                    format!(
+                        "`workdir` was removed: the agent always starts in {WORK_ROOT}, \
+                         where its work is kept; delete this line"
+                    ),
+                ))
             }
             "provision" => {
                 seen.provision.check(node, "provision", text, path)?;
@@ -264,15 +265,14 @@ fn parse(text: &str, path: &Path) -> anyhow::Result<CellDeclaration> {
     Ok(decl)
 }
 
-/// First-occurrence tracker for the single-valued nodes. `workdir`,
-/// `provision` and `net` may each appear at most once: a second `workdir` or
-/// `provision` would silently override the first (last-wins), and a second
+/// First-occurrence tracker for the single-valued nodes. `provision` and
+/// `net` may each appear at most once: a second `provision` would silently
+/// override the first (last-wins), and a second
 /// `net` would silently *merge* its `allow` children into the first block's
 /// allowlist. Both are guesses the grammar refuses to make, so a repeat is a
 /// located error naming the node and citing both occurrences.
 #[derive(Default)]
 struct SingleValued {
-    workdir: FirstSeen,
     provision: FirstSeen,
     net: FirstSeen,
 }
@@ -546,7 +546,11 @@ fn property_name(entry: &KdlEntry) -> &str {
     entry.name().map(|name| name.value()).unwrap_or_default()
 }
 
-/// Require exactly one string argument, e.g. the `"/work"` of `workdir`.
+/// Where the agent's repositories and work live inside every cell, and where
+/// the agent starts. Fixed: a Cellfile can't move it.
+pub const WORK_ROOT: &str = "/work";
+
+/// Require exactly one string argument, e.g. the name of `secret`.
 fn only_string_argument(
     node: &KdlNode,
     what: &str,
@@ -776,7 +780,7 @@ fn old_format_hint(text: &str) -> Option<String> {
             return Some(format!(
                 "hint: line {} (`{line}`) looks like the old `key = value` Cellfile \
                  format. Cellfiles are now KDL v2: `provision \"shell\" \
-                 script=\"./provision.sh\"`, `workdir \"/work\"`, `env NAME=\"value\"`, \
+                 script=\"./provision.sh\"`, `env NAME=\"value\"`, \
                  `net {{ allow \"host\" port=443 }}`, and comments start with `//`.",
                 index + 1
             ));
@@ -820,15 +824,12 @@ mod tests {
         assert_eq!(d.declaration.provisioner, Provisioner::None);
         assert!(d.declaration.environment.is_empty());
         assert!(d.declaration.network.allowed_endpoints.is_empty());
-        assert!(d.declaration.workdir.is_empty());
     }
 
     #[test]
     fn parses_all_nodes() {
         let text = r#"
 // a comment
-workdir "/work"
-
 provision "shell" script="./provision.sh" {
     host-path "~/.nvm/versions/node"
     host-path "~/.cargo"
@@ -852,7 +853,6 @@ net {
                 host_paths: vec!["~/.nvm/versions/node".into(), "~/.cargo".into()],
             }
         );
-        assert_eq!(decl.workdir, "/work");
         assert_eq!(
             decl.environment,
             vec![
@@ -964,6 +964,14 @@ net {
     }
 
     #[test]
+    fn workdir_reports_that_it_is_gone() {
+        let err = parse("workdir \"/work/app\"\n", &dir()).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("`workdir` was removed"), "{message}");
+        assert!(message.contains("/tmp/x/Cellfile:1:1:"), "{message}");
+    }
+
+    #[test]
     fn package_and_seed_report_that_they_are_gone() {
         let err = parse("package \"node\"\n", &dir()).unwrap_err();
         let message = err.to_string();
@@ -981,7 +989,7 @@ net {
 
     #[test]
     fn syntax_errors_are_located() {
-        let err = parse("workdir \"/work\"\nnet {\n", &dir()).unwrap_err();
+        let err = parse("secret KEY\nnet {\n", &dir()).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("/tmp/x/Cellfile:2:"), "{message}");
     }
@@ -1008,27 +1016,10 @@ env.PATH = /usr/bin
 
     #[test]
     fn a_v1_hash_comment_gets_a_migration_hint() {
-        let err = parse("# a v1 comment\nworkdir \"/work\"\n", &dir()).unwrap_err();
+        let err = parse("# a v1 comment\nsecret KEY\n", &dir()).unwrap_err();
         assert!(
             err.to_string().contains("comments start with `//`"),
             "{err}"
-        );
-    }
-
-    #[test]
-    fn duplicate_workdir_is_an_error_citing_both() {
-        let err = parse("workdir \"/a\"\nworkdir \"/b\"\n", &dir()).unwrap_err();
-        let message = err.to_string();
-        assert!(
-            message.contains("`workdir` may be declared only once"),
-            "{message}"
-        );
-        // Points at the second occurrence...
-        assert!(message.contains("/tmp/x/Cellfile:2:1:"), "{message}");
-        // ...and cites the first.
-        assert!(
-            message.contains("first declared at /tmp/x/Cellfile:1:1"),
-            "{message}"
         );
     }
 
@@ -1143,12 +1134,12 @@ net {
 
     #[test]
     fn a_type_annotation_on_a_node_is_an_error() {
-        // Finding 2: `(ty)workdir "/annotated"` used to parse as `workdir`,
-        // silently dropping the annotation. It must now be a located error.
-        let err = parse("(ty)workdir \"/annotated\"\n", &dir()).unwrap_err();
+        // Finding 2: `(ty)secret KEY` used to parse as `secret`, silently
+        // dropping the annotation. It must now be a located error.
+        let err = parse("(ty)secret KEY\n", &dir()).unwrap_err();
         let message = err.to_string();
         assert!(
-            message.contains("type annotation `(ty)` on `workdir` is not supported"),
+            message.contains("type annotation `(ty)` on `secret` is not supported"),
             "{message}"
         );
         assert!(message.contains("/tmp/x/Cellfile:1:2:"), "{message}");
@@ -1156,14 +1147,14 @@ net {
 
     #[test]
     fn a_type_annotation_on_a_value_is_an_error() {
-        // The annotation on a value (`workdir (ty)"/x"`) was equally ignored.
-        let err = parse("workdir (ty)\"/annotated\"\n", &dir()).unwrap_err();
+        // The annotation on a value (`secret (ty)KEY`) was equally ignored.
+        let err = parse("secret (ty)KEY\n", &dir()).unwrap_err();
         let message = err.to_string();
         assert!(
-            message.contains("type annotation `(ty)` on a value of `workdir` is not supported"),
+            message.contains("type annotation `(ty)` on a value of `secret` is not supported"),
             "{message}"
         );
-        assert!(message.contains("/tmp/x/Cellfile:1:10:"), "{message}");
+        assert!(message.contains("/tmp/x/Cellfile:1:9:"), "{message}");
 
         // Also inside a child block, e.g. an annotated port.
         let err = parse("net {\n    allow \"h\" port=(u8)80\n}\n", &dir()).unwrap_err();

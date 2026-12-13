@@ -31,7 +31,7 @@ fn run(dir: &std::path::Path, program: &str) -> (std::process::Output, String, S
 fn write_shell_cellfile(dir: &std::path::Path) {
     fs::write(
         dir.join("Cellfile"),
-        "provision \"shell\" script=\"./provision.sh\"\nworkdir \"/work\"\n",
+        "provision \"shell\" script=\"./provision.sh\"\n",
     )
     .expect("write Cellfile");
     fs::write(
@@ -56,7 +56,7 @@ fn script_provisioner_installs_tool_visible_in_sandbox() {
     // A Cellfile that selects the shell provisioner.
     fs::write(
         dir.path().join("Cellfile"),
-        "provision \"shell\" script=\"./provision.sh\"\nworkdir \"/work\"\n",
+        "provision \"shell\" script=\"./provision.sh\"\n",
     )
     .expect("write Cellfile");
 
@@ -221,7 +221,7 @@ fn cell_override_with_shell_provisioner() {
 
     fs::write(
         dir.path().join("Cellfile"),
-        "provision \"shell\" script=\"./provision.sh\"\nworkdir \"/work\"\n",
+        "provision \"shell\" script=\"./provision.sh\"\n",
     )
     .expect("write Cellfile");
     fs::write(

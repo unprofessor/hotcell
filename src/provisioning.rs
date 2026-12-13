@@ -385,12 +385,7 @@ pub fn provision(
     let cell_root = state::fs_dir(&cell.cellfile_directory, &cell.name);
     std::fs::create_dir_all(&cell_root)?;
 
-    let workdir = if declaration.workdir.is_empty() {
-        "/work"
-    } else {
-        declaration.workdir.as_str()
-    }
-    .to_string();
+    let workdir = crate::cellfile::WORK_ROOT.to_string();
 
     let ctx = ProvisionContext {
         cell_root: cell_root.clone(),
@@ -407,7 +402,33 @@ pub fn provision(
     // don't want them (or the host username they'd embed) visible to the
     // agent.
     isolation::clean_staging(&cell_root);
+    if matches!(outcome, ProvisionOutcome::Succeeded(_)) {
+        for target in hidden_by_volumes(&cell_root, &plan.volumes) {
+            eprintln!(
+                "warning: volume mount hides image files in {target}"
+            );
+        }
+    }
     Ok(outcome)
+}
+
+/// The volume paths where the rootfs already has something, which the volume
+/// mounted there will hide from the agent: an image's own files at `/work`
+/// or at the agent's home.
+fn hidden_by_volumes(cell_root: &Path, volumes: &[(PathBuf, String)]) -> Vec<String> {
+    volumes
+        .iter()
+        .map(|(_, target)| target)
+        .filter(|target| {
+            let path = workdir_host_path(cell_root, target);
+            match std::fs::read_dir(&path) {
+                Ok(mut entries) => entries.next().is_some(),
+                // Not a folder: a file there is hidden too; nothing there isn't.
+                Err(_) => path.symlink_metadata().is_ok(),
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// The no-op provisioner (`kind = "none"`). It creates an empty working
@@ -548,6 +569,36 @@ impl Provisioner for OciProvisioner {
             Ok(()) => ProvisionOutcome::Succeeded(declaration.clone()),
             Err(e) => ProvisionOutcome::Failed(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn image_files_under_a_volume_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let volumes = [
+            (PathBuf::from("/state/home"), "/home/agent".to_string()),
+            (PathBuf::from("/state/work"), "/work".to_string()),
+        ];
+        assert!(hidden_by_volumes(root.path(), &volumes).is_empty());
+
+        // An empty folder hides nothing.
+        std::fs::create_dir_all(root.path().join("home/agent")).unwrap();
+        std::fs::create_dir_all(root.path().join("work")).unwrap();
+        assert!(hidden_by_volumes(root.path(), &volumes).is_empty());
+
+        std::fs::write(root.path().join("work/app.js"), "").unwrap();
+        assert_eq!(hidden_by_volumes(root.path(), &volumes), ["/work"]);
+
+        std::fs::remove_dir(root.path().join("home/agent")).unwrap();
+        std::fs::write(root.path().join("home/agent"), "").unwrap();
+        assert_eq!(
+            hidden_by_volumes(root.path(), &volumes),
+            ["/home/agent", "/work"]
+        );
     }
 }
 

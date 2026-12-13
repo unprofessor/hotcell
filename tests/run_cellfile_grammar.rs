@@ -65,7 +65,7 @@ fn a_v1_cellfile_reports_the_format_change() {
 #[test]
 fn passthrough_and_secret_vars_resolve_from_the_host_environment() {
     let (success, stderr) = plan_with_cellfile_env(
-        "workdir \"/work\"\nenv PI_PROVIDER\nsecret HOTCELL_TEST_SECRET\n",
+        "env PI_PROVIDER\nsecret HOTCELL_TEST_SECRET\n",
         &[
             ("PI_PROVIDER", "anthropic"),
             ("HOTCELL_TEST_SECRET", "sk-from-host-env"),
@@ -99,7 +99,7 @@ fn passthrough_and_secret_vars_resolve_from_the_host_environment() {
 #[test]
 fn a_plan_without_secrets_shows_every_value_and_no_footer() {
     let (success, stderr) = plan_with_cellfile_env(
-        "workdir \"/work\"\nenv PI_PROVIDER\n",
+        "env PI_PROVIDER\n",
         &[("PI_PROVIDER", "anthropic")],
         &[],
     );
@@ -121,7 +121,7 @@ fn a_plan_without_secrets_shows_every_value_and_no_footer() {
 #[test]
 fn a_missing_passthrough_is_a_hard_error() {
     let (success, stderr) = plan_with_cellfile_env(
-        "workdir \"/work\"\nenv PI_PROVIDER\n",
+        "env PI_PROVIDER\n",
         &[],
         &["PI_PROVIDER"],
     );
@@ -140,7 +140,7 @@ fn a_missing_passthrough_is_a_hard_error() {
 #[test]
 fn a_missing_secret_is_a_hard_error() {
     let (success, stderr) = plan_with_cellfile_env(
-        "workdir \"/work\"\nsecret ANTHROPIC_API_KEY\n",
+        "secret ANTHROPIC_API_KEY\n",
         &[],
         &["ANTHROPIC_API_KEY"],
     );
@@ -154,7 +154,7 @@ fn a_missing_secret_is_a_hard_error() {
 /// A literal `env` var still reaches the plan as a `--setenv` argument.
 #[test]
 fn literal_env_vars_reach_the_plan() {
-    let (success, stderr) = plan_with_cellfile("workdir \"/work\"\nenv GREETING=\"hello there\"\n");
+    let (success, stderr) = plan_with_cellfile("env GREETING=\"hello there\"\n");
     assert!(success, "stderr: {stderr}");
     assert!(
         stderr.contains("--setenv GREETING 'hello there'"),
@@ -185,13 +185,13 @@ fn package_and_seed_report_that_they_are_gone() {
 /// the file, not silently ignored.
 #[test]
 fn an_unknown_node_is_a_located_error() {
-    let (success, stderr) = plan_with_cellfile("workdir \"/work\"\nnett {\n    allow \"h\"\n}\n");
+    let (success, stderr) = plan_with_cellfile("nett {\n    allow \"h\"\n}\n");
     assert!(!success, "stderr: {stderr}");
     assert!(
         stderr.contains("unknown Cellfile node `nett`"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("Cellfile:2:1:"), "stderr: {stderr}");
+    assert!(stderr.contains("Cellfile:1:1:"), "stderr: {stderr}");
 }
 
 /// A repeated single-valued node (here `provision`) fails the run through

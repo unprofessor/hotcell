@@ -26,9 +26,6 @@ use crate::cellfile::{Cellfile, EnvSource, EnvVar, Provisioner};
 use crate::isolation::{self, AgentBridge, Argument, BRIDGE_DIR};
 use crate::state;
 
-/// Default in-sandbox working directory when the Cellfile declares none.
-pub const DEFAULT_WORKDIR: &str = "/work";
-
 /// Where an image-rooted cell's home volume is mounted when the Cellfile
 /// declares no `HOME`.
 pub const DEFAULT_AGENT_HOME: &str = "/home/agent";
@@ -287,11 +284,7 @@ pub fn build_execution_plan(
         !declaration.network.allowed_endpoints.is_empty(),
     )?;
 
-    let workdir = if declaration.workdir.is_empty() {
-        DEFAULT_WORKDIR
-    } else {
-        declaration.workdir.as_str()
-    };
+    let workdir = crate::cellfile::WORK_ROOT;
     // Resolve declared env vars into the concrete key/value pairs the agent
     // receives as `--setenv`. Literal values come from the Cellfile;
     // passthrough and secret values are read from hotcell's OWN process
@@ -384,9 +377,9 @@ pub fn build_execution_plan(
 
     // An image-rooted cell keeps the agent's work and home in volumes
     // outside the image's files, so re-provisioning can replace the image
-    // without losing them (`AgentWorkOutlivesTheImage`). A volume follows its
-    // role, so its folder is named for the role, not the path. Home goes
-    // first, in case the workdir is inside it.
+    // without losing them (`AgentWorkOutlivesTheImage`). The work volume is
+    // always at the work root, which holds every repository; the home volume
+    // follows the declared HOME. Home goes first, in case /work is inside it.
     let volumes = if matches!(declaration.provisioner, Provisioner::Oci { .. }) {
         let home = env
             .iter()
@@ -399,7 +392,7 @@ pub fn build_execution_plan(
             ),
             (
                 isolation::absolutize(&state::work_volume_dir(&cellfile.directory, name)),
-                workdir.to_string(),
+                crate::cellfile::WORK_ROOT.to_string(),
             ),
         ]
     } else {
@@ -539,7 +532,7 @@ mod tests {
             "agent",
             isolation::build_agent_command(
                 &cell_fs,
-                DEFAULT_WORKDIR,
+                crate::cellfile::WORK_ROOT,
                 &env,
                 None,
                 None,
@@ -549,7 +542,7 @@ mod tests {
         );
         ExecutionPlan {
             cell_fs,
-            workdir: DEFAULT_WORKDIR.to_string(),
+            workdir: crate::cellfile::WORK_ROOT.to_string(),
             provisioning: Vec::new(),
             provisioning_skipped: false,
             volumes: Vec::new(),
