@@ -19,7 +19,7 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use shlex::try_quote;
 
 use crate::cellfile::{Cellfile, EnvSource, EnvVar, Provisioner};
@@ -28,6 +28,10 @@ use crate::state;
 
 /// Default in-sandbox working directory when the Cellfile declares none.
 pub const DEFAULT_WORKDIR: &str = "/work";
+
+/// Where an image-rooted cell's home volume is mounted when the Cellfile
+/// declares no `HOME`.
+pub const DEFAULT_AGENT_HOME: &str = "/home/agent";
 
 /// One planned command: a label plus the `bwrap` arguments it will run
 /// with. The arguments are the source of truth — [`PlanStep::command`]
@@ -69,6 +73,11 @@ pub struct ExecutionPlan {
     /// provisioned with current inputs (as opposed to the `none` provisioner,
     /// which never has a bwrap step).
     pub provisioning_skipped: bool,
+
+    /// An image-rooted cell's volumes: each host folder (under the cell's
+    /// state directory) and the path it's mounted at in the agent step.
+    /// Empty for other cells. Created when the run executes.
+    pub volumes: Vec<(PathBuf, String)>,
 
     /// The agent's bwrap step. Always present.
     pub agent: PlanStep,
@@ -334,17 +343,6 @@ pub fn build_execution_plan(
             vec![PlanStep::new("provisioning", arguments)]
         }
         (true, Provisioner::Oci { image }) => {
-            // umoci adds to what's there, and that may include the agent's
-            // files, so an image is only unpacked into an empty rootfs.
-            if std::fs::read_dir(&cell_fs).is_ok_and(|mut entries| entries.next().is_some()) {
-                bail!(
-                    "cell {name:?} already has files from an earlier provisioning, and an oci \
-                     cell is only unpacked into an empty rootfs; run \
-                     `hotcell destroy --name {name}` to start over (or remove {} if destroy \
-                     refuses)",
-                    cell_fs.display()
-                );
-            }
             let host = oci_host.expect("validate_provisioner returns host details for oci");
             let store = isolation::absolutize(&state::image_dir(&cellfile.directory, name));
             vec![
@@ -384,6 +382,30 @@ pub fn build_execution_plan(
         })
     };
 
+    // An image-rooted cell keeps the agent's work and home in volumes
+    // outside the image's files, so re-provisioning can replace the image
+    // without losing them (`AgentWorkOutlivesTheImage`). A volume follows its
+    // role, so its folder is named for the role, not the path. Home goes
+    // first, in case the workdir is inside it.
+    let volumes = if matches!(declaration.provisioner, Provisioner::Oci { .. }) {
+        let home = env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .map_or(DEFAULT_AGENT_HOME, |(_, value)| value.as_str());
+        vec![
+            (
+                isolation::absolutize(&state::home_volume_dir(&cellfile.directory, name)),
+                home.to_string(),
+            ),
+            (
+                isolation::absolutize(&state::work_volume_dir(&cellfile.directory, name)),
+                workdir.to_string(),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+
     let agent = PlanStep::new(
         "agent",
         isolation::build_agent_command(
@@ -391,7 +413,7 @@ pub fn build_execution_plan(
             workdir,
             &env,
             bridge.as_ref(),
-            !matches!(declaration.provisioner, Provisioner::Oci { .. }),
+            matches!(declaration.provisioner, Provisioner::Oci { .. }).then_some(&volumes[..]),
             program,
             args,
         ),
@@ -403,6 +425,7 @@ pub fn build_execution_plan(
         provisioning_skipped: !provisioning_will_run
             && !matches!(declaration.provisioner, Provisioner::None),
         provisioning,
+        volumes,
         agent,
         bridge,
         secret_keys,
@@ -519,7 +542,7 @@ mod tests {
                 DEFAULT_WORKDIR,
                 &env,
                 None,
-                true,
+                None,
                 "/bin/echo",
                 &["hi".to_string()],
             ),
@@ -529,6 +552,7 @@ mod tests {
             workdir: DEFAULT_WORKDIR.to_string(),
             provisioning: Vec::new(),
             provisioning_skipped: false,
+            volumes: Vec::new(),
             agent,
             bridge: None,
             secret_keys,

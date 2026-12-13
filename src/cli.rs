@@ -238,6 +238,9 @@ fn run_cell(
     // cell rootfs even if a provisioner forgot to create it.
     let workdir_host = crate::provisioning::workdir_host_path(&plan.cell_fs, &plan.workdir);
     std::fs::create_dir_all(&workdir_host)?;
+    for (host, _) in &plan.volumes {
+        std::fs::create_dir_all(host)?;
+    }
 
     // Network firewall (HTTP allowlist proxy) with a loopback-only bridge.
     //

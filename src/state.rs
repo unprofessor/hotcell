@@ -52,6 +52,18 @@ pub fn image_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join("image")
 }
 
+/// An image-rooted cell's work volume, mounted at its workdir:
+/// `{state_dir}/work`, outside the rootfs so re-provisioning keeps it.
+pub fn work_volume_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
+    cell_state_dir(cellfile_directory, name).join("work")
+}
+
+/// An image-rooted cell's home volume, mounted at the agent's home:
+/// `{state_dir}/home`, outside the rootfs so re-provisioning keeps it.
+pub fn home_volume_dir(cellfile_directory: &Path, name: &str) -> PathBuf {
+    cell_state_dir(cellfile_directory, name).join("home")
+}
+
 /// Path for a session's log file, derived from the cell's state directory.
 pub fn log_file_path(cellfile_directory: &Path, name: &str) -> PathBuf {
     cell_state_dir(cellfile_directory, name).join("session.log")

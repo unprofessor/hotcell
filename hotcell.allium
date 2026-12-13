@@ -520,6 +520,8 @@ rule DeathOfOrphanedShadow {
 }
 
 -- Destroying: tear down the provisioned filesystem, return to unprovisioned.
+-- An image-rooted cell's work volumes are part of its filesystem here and go
+-- with it.
 -- Destruction also takes the cell's shadows, so it carries the same
 -- work-preservation guard, and the same deliberate override.
 
@@ -681,7 +683,20 @@ surface DeveloperCLI {
         -- filesystem after the session ends. They are accessible to the
         -- developer until the cell is destroyed. The cell's filesystem is
         -- backed by the state directory, so agent-produced files live
-        -- alongside other cell state.
+        -- alongside other cell state. In an image-rooted cell only the work
+        -- volumes outlive a re-provision: see AgentWorkOutlivesTheImage.
+
+    @guarantee AgentWorkOutlivesTheImage
+        -- In a cell provisioned from an OCI image, the working directory and
+        -- the agent's home (its declared HOME, else /home/agent) are volumes:
+        -- cell state kept apart from the image's filesystem and mounted over
+        -- it at those paths, writable by the agent. They persist across
+        -- sessions and across re-provisioning, so a new image never costs the
+        -- agent its work; only destroying the cell removes them. A volume
+        -- follows its role, not its path: if the declared workdir or HOME
+        -- changes, the same volume appears at the new path. Volumes start
+        -- empty, and while mounted they hide whatever the image itself has at
+        -- those paths.
 
     @guarantee ImageCellValidatedEarly
         -- An oci provisioner whose image reference is not pinned to a content
@@ -692,6 +707,13 @@ surface DeveloperCLI {
         -- host's shared libraries). Each is reported before the execution plan
         -- is displayed and before anything runs. Cells of other kinds need no
         -- such tooling.
+
+    @guarantee ImageReplacedNotMixed
+        -- Re-provisioning an oci cell discards its previous image filesystem,
+        -- including a partial one left by a failed unpack, and unpacks the new
+        -- image into an empty one, so the cell's root is always exactly one
+        -- image. Changes the agent made outside its volumes are discarded with
+        -- it; the volumes themselves are untouched (AgentWorkOutlivesTheImage).
 
     @guarantee BindableCellOrEarlyFailure
         -- A declared repo slot is a requirement. If any slot has no binding on
@@ -856,5 +878,7 @@ open question "provisioning_identity excludes the whole environment, which is on
 open question "Does boundary inspection of exchanged content (scanning or sanitising what crosses in either direction) belong in this contract, or does it remain outside the specification until a concrete policy exists? v1 assumes the latter and deliberately says nothing about it."
 open question "Should an oci cell be able to run a provision script on top of its image (as a Dockerfile's RUN follows its FROM), with the script running in the image-rooted cell rather than on the host's base system? v1 offers the image alone."
 open question "Should an oci image reference be allowed to name a tag rather than a digest, resolved to a digest when the plan is built and recorded for staleness? v1 requires a digest so a cell's identity never moves under it."
+open question "Should shell-provisioned cells get the same work volumes as image-rooted ones, so their rootfs could be rebuilt from scratch on re-provision too? v1 keeps the agent's files in a shell cell's single filesystem, which re-provisioning runs the script over."
+open question "Should an oci cell's work volumes be seeded from what the image has at those paths when they are first created, as container runtimes do for named volumes? v1 starts them empty."
 open question "Should registry logins that delegate to an external credential helper (cloud providers' docker-credential-* helpers, OS keyrings) be supported, and how narrowly can the fetch sandbox be widened to reach one? v1 refuses them."
 open question "Can a provisioner mutate the declaration during provisioning (e.g. inject environment variables it discovered), or is the declaration strictly authoritative and the provisioner only seeds the filesystem? v1 assumes the latter."

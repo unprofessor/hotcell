@@ -493,9 +493,12 @@ impl Provisioner for ScriptProvisioner {
 
 /// The OCI image provisioner (`kind = "oci"`). It runs the plan's two steps:
 /// `fetch` pulls the image into the cell's image store, then `unpack`
-/// extracts it into the rootfs, which the plan builder has already checked is
-/// empty. The store is a scratch area: emptied before the fetch and removed
-/// once the unpack is done, whatever the outcome.
+/// extracts it into the rootfs. umoci adds to whatever the rootfs holds, so
+/// after a successful fetch the rootfs is emptied first: a previous image,
+/// a partial unpack and changes the agent made outside its volumes are
+/// discarded (`ImageReplacedNotMixed`). The volumes live outside the rootfs
+/// and are untouched. The store is a scratch area: emptied before the fetch
+/// and removed once the unpack is done, whatever the outcome.
 pub struct OciProvisioner;
 
 impl Provisioner for OciProvisioner {
@@ -518,23 +521,33 @@ impl Provisioner for OciProvisioner {
                 store.display()
             ));
         }
-        let outcome = [fetch, unpack]
-            .into_iter()
-            .find_map(|step| match step.command().status() {
-                Ok(status) if status.success() => None,
-                Ok(status) => Some(format!(
-                    "image {} exited with code {}",
-                    step.label,
-                    status.code().unwrap_or(-1)
-                )),
-                Err(e) => Some(format!("failed to run image {}: {e}", step.label)),
-            })
-            .map_or_else(
-                || ProvisionOutcome::Succeeded(declaration.clone()),
-                ProvisionOutcome::Failed,
-            );
+        let run = |step: &PlanStep| match step.command().status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "image {} exited with code {}",
+                step.label,
+                status.code().unwrap_or(-1)
+            )),
+            Err(e) => Err(format!("failed to run image {}: {e}", step.label)),
+        };
+        let empty_rootfs = || {
+            let root = &ctx.cell_root;
+            std::fs::remove_dir_all(root)
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(e),
+                })
+                .and_then(|()| std::fs::create_dir_all(root))
+                .map_err(|e| format!("empty the cell rootfs {}: {e}", root.display()))
+        };
+        let outcome = run(fetch)
+            .and_then(|()| empty_rootfs())
+            .and_then(|()| run(unpack));
         let _ = std::fs::remove_dir_all(store);
-        outcome
+        match outcome {
+            Ok(()) => ProvisionOutcome::Succeeded(declaration.clone()),
+            Err(e) => ProvisionOutcome::Failed(e),
+        }
     }
 }
 

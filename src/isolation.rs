@@ -305,9 +305,12 @@ pub struct AgentBridge {
 /// containing only the declared `env` vars, and network access governed by
 /// `bridge`.
 ///
-/// `host_base` layers the host's read-only base system ([`BASE_RO_BINDS`])
-/// over the rootfs. It is false for an image-rooted cell, whose rootfs
-/// brings its own userland (`ImageIsTheRoot`).
+/// `image_volumes` is `None` for a host-based cell, which gets the host's
+/// read-only base system ([`BASE_RO_BINDS`]) over its rootfs. An
+/// image-rooted cell's rootfs brings its own userland (`ImageIsTheRoot`), so
+/// it gets no host base; instead each of its volumes, a host folder and the
+/// path it appears at, is mounted read-write over the image
+/// (`AgentWorkOutlivesTheImage`). List a volume before any volume inside it.
 ///
 /// Network handling:
 /// - `bridge = None` (empty/offline policy): `--unshare-net` is kept, so the
@@ -336,7 +339,7 @@ pub fn build_agent_command(
     workdir: &str,
     env: &[(String, String)],
     bridge: Option<&AgentBridge>,
-    host_base: bool,
+    image_volumes: Option<&[(PathBuf, String)]>,
     program: &str,
     args: &[String],
 ) -> Vec<Argument> {
@@ -349,13 +352,24 @@ pub fn build_agent_command(
 
     // Cell rootfs as the sandbox root.
     arguments.push(Argument::new("--bind", [cell_fs_str, "/".to_string()]));
-    // Read-only base system, unless the cell brings its own.
-    if host_base {
-        for (src, dst) in BASE_RO_BINDS {
-            arguments.push(Argument::new(
-                "--ro-bind",
-                [src.to_string(), dst.to_string()],
-            ));
+    match image_volumes {
+        // Read-only base system for a cell that doesn't bring its own.
+        None => {
+            for (src, dst) in BASE_RO_BINDS {
+                arguments.push(Argument::new(
+                    "--ro-bind",
+                    [src.to_string(), dst.to_string()],
+                ));
+            }
+        }
+        Some(volumes) => {
+            for (host, target) in volumes {
+                let host = absolutize(host)
+                    .to_str()
+                    .expect("volume path must be valid UTF-8")
+                    .to_string();
+                arguments.push(Argument::new("--bind", [host, target.clone()]));
+            }
         }
     }
     arguments.push(Argument::new("--tmpfs", ["/tmp".to_string()]));
@@ -651,7 +665,8 @@ mod tests {
 
     fn agent(cell_fs: &Path, host_base: bool, program: &str, args: &[&str]) -> Vec<Argument> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        build_agent_command(cell_fs, "/work", &[], None, host_base, program, &args)
+        let volumes = (!host_base).then_some(&[][..]);
+        build_agent_command(cell_fs, "/work", &[], None, volumes, program, &args)
     }
 
     fn ro_bind_targets(arguments: &[Argument]) -> Vec<&str> {
@@ -660,6 +675,36 @@ mod tests {
             .filter(|a| a.flag == "--ro-bind")
             .map(|a| a.values[1].as_str())
             .collect()
+    }
+
+    #[test]
+    fn an_image_rooted_agent_gets_its_volumes_read_write() {
+        let volumes = [
+            (PathBuf::from("/cell/home"), "/home/agent".to_string()),
+            (PathBuf::from("/cell/work"), "/work".to_string()),
+        ];
+        let arguments = build_agent_command(
+            Path::new("/cell/fs"),
+            "/work",
+            &[],
+            None,
+            Some(&volumes),
+            "/bin/true",
+            &[],
+        );
+        let binds: Vec<[&str; 2]> = arguments
+            .iter()
+            .filter(|a| a.flag == "--bind")
+            .map(|a| [a.values[0].as_str(), a.values[1].as_str()])
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                ["/cell/fs", "/"],
+                ["/cell/home", "/home/agent"],
+                ["/cell/work", "/work"],
+            ]
+        );
     }
 
     #[test]
